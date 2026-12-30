@@ -990,6 +990,7 @@
  "a task is being done: try again when it is over": "сейчас выполняется задача: повторите, когда она закончится",
  "about {}% {}": "≈ {} % {}",
  "act in {}": "действовать в {}",
+ "added: {}": "добавлено: {}",
  "address “{}”": "адрес «{}»",
  "always": "всегда",
  "an uncompressed 16-bit WAV (PCM) is needed": "нужен 16-битный WAV без сжатия (PCM)",

@@ -13,6 +13,7 @@ Figaro is no longer stopped by keys that do nothing, and waits its turn when ano
 - The sounds of dictation no longer fall silent after Figaro has run for several days. (Mac)
 - A report about a problem now tells whether a click, a scroll or a key stopped the task, never which key.
 - A menu Figaro opens in an older program, as in Registry Editor, no longer stops its own task with “you clicked or pressed a key”. (Windows)
+- In a short task Figaro no longer says “done” before it has seen what its last click or key did: if the program asks something or shows an error, it finishes the work first.
 
 ## 0.4.36 - 2026-12-29
 

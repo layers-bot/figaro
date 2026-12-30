@@ -144,6 +144,9 @@ const CHECKED_FROM_ROUND: usize = 3;
 /// So is a done line that came along with this many steps: they were all written before
 /// the first one ran, and nobody has seen what came of them.
 const CHECKED_FROM_STEPS: usize = 4;
+/// How often the «done» of a short task, written before its last step ran, goes back for a
+/// look at what came of it.
+const MAX_LOOKS_AT_END: usize = 2;
 /// A new conversation with Claude after this many rounds, told what happened so far in
 /// words: every screenshot stays in a conversation and is sent again with each round, so
 /// in a long task a round cost more and more (178k tokens by the 43rd).
@@ -1657,6 +1660,7 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
     // the question this task stopped on, for the program that gave it
     let mut waits_on = String::new();
     let mut checks = 0;
+    let mut looks_at_end = 0;
     let mut retried = false;
     // what a test found, and where its screenshots are kept
     let mut found: Vec<Value> = Vec::new();
@@ -2598,6 +2602,18 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
             emit(json!({"type": "check", "claimed": summary}));
             let last = history.pop().unwrap_or_default();
             history.push(format!("{}\n{}", last, check_words(round, summary, &parts_to_check(task, &first_plan))));
+            // the last step is still being drawn
+            std::thread::sleep(Duration::from_millis(400));
+            continue;
+        }
+        // a short task: written before the last step ran, «done» is a guess, unless that step
+        // tells by itself that it worked
+        if let (Some(summary), true) = (&plan.done, all_ran && !plan.failed && !tested && !proves_itself(&plan.steps, &results) && looks_at_end < MAX_LOOKS_AT_END && checks == 0 && round < o.rounds) {
+            looks_at_end += 1;
+            acted = false;
+            emit(json!({"type": "check", "claimed": summary, "short": true}));
+            let last = history.pop().unwrap_or_default();
+            history.push(format!("{}\n{}", last, look_words(round, summary)));
             // the last step is still being drawn
             std::thread::sleep(Duration::from_millis(400));
             continue;
@@ -4021,6 +4037,34 @@ fn check_words(round: usize, claimed: &str, plan: &str) -> String {
         "Round {}: you say it is done: «{}». Do not trust it: look at this screenshot as a strict reviewer. Go through every part the person asked for and find it on the screen; what another slide, page or tab hides, open and look at, but not a switch, slider or list that a \"set\" step of yours brought to its state: that step succeeds only after the control itself was read, so it counts as seen. Empty or leftover placeholders, a design or effect on only some of the parts, cut-off or overlapping text count as not done. So does a change to another thing than the one they named, a change nobody asked for, and a word that autocorrect altered. What is too small to read there, zoom. Something missing or plainly broken: fix all of it in one round. A matter of taste or of a few pixels that the person did not ask about is not worth a step. Everything there: reply with two lines. First {{\"check\":[{{\"part\":\"…\",\"seen\":\"…\",\"ok\":true}}]}}: one entry for each thing the person asked for, in their words and not your plan's, with every condition they named (which folder, what name, what format, how many, each on its own line); \"seen\" is what proves it, read from the screen or the list now: the text, the value, the window's title, bare, in a few words, no sentences (the person does not read this line and waits for it). For a file saved or moved add \"path\":\"its full path\": the pilot looks whether it is there and of the kind they asked for; a copy under another name or format is not it, and one not saved yet is not done. \"ok\":false for what you could not see. Then the done line, naming only what you have seen.{}",
         round, claimed, parts
     )
+}
+
+/// The same for a short task, without the list of parts: one look at what the last step did.
+fn look_words(round: usize, claimed: &str) -> String {
+    format!(
+        "Round {}: you wrote «{}» before the last step had run, so nobody has seen what came of it. Look at this screen and read the task again: is every part of what the person asked for there? If it is, reply with the done line alone, naming only what you see. If a part was left out, or the program asks something, shows an error or has not taken the step, finish the work. If this screen does not show whether it is done, open the place that does; never send a done line that says you cannot tell: when there is no way to find out, that is the failed line. A step that went through is not done again, unless this screen shows it did not take.",
+        round, claimed
+    )
+}
+
+/// Does the last step that did something tell by itself that it worked, so that no look is needed?
+/// A control brought to a state and typed text are read back by the engine; an `open` ends with
+/// the program or the page in front. That a click, a key or a menu item changed something on the
+/// screen does not say that it changed what was asked for.
+fn proves_itself(steps: &[Value], results: &[Value]) -> bool {
+    let word = |s: &Value| s["do"].as_str().unwrap_or("").split_whitespace().next().unwrap_or("").to_lowercase();
+    let Some(k) = steps.iter().rposition(|s| !matches!(word(s).as_str(), "sleep" | "wait" | "look" | "move" | "release")) else { return true };
+    let read_back = || {
+        let checks = results.iter().find(|r| r["type"] == "result" && r["step"].as_u64() == Some(k as u64 + 1)).and_then(|r| r["checks"].as_array());
+        checks.is_some_and(|c| c.iter().any(|c| matches!(c["kind"].as_str(), Some("text_value" | "control_state")) && c["verdict"] == "confirmed"))
+    };
+    match word(&steps[k]).as_str() {
+        "open" | "scroll" => true,
+        "set" => only_sets(&steps[k]) || read_back(),
+        // a line break sends it somewhere, and what came of that is not in the field
+        "text" => !steps[k]["do"].as_str().is_some_and(|d| d.contains('\n') || d.contains("\\n")) && read_back(),
+        _ => false,
+    }
 }
 
 /// A done line that is sent back to be checked against the screen, however short the task.
@@ -8014,6 +8058,28 @@ mod tests {
         for s in ["Презентация готова, файл сохранён в Документы.", "Ничего не осталось: всё сделано.", "All eight slides are there."] {
             assert!(!admits_short(s), "{}", s);
         }
+    }
+
+    #[test]
+    fn a_short_task_is_done_when_its_last_step_was_seen_to_work() {
+        let proven = |steps: &[&str], kind: &str, verdict: &str| {
+            let steps: Vec<Value> = steps.iter().map(|d| json!({"do": d})).collect();
+            let results: Vec<Value> = (1..=steps.len()).map(|n| json!({"type": "result", "step": n, "status": "succeeded", "checks": [{"kind": kind, "verdict": verdict}]})).collect();
+            proves_itself(&steps, &results)
+        };
+        // something changed on the screen: what, nobody has looked
+        for last in ["click «Save»", "key return", "key cmd+s", "menu File > Save", "text lofi\n", "text lofi\\n"] {
+            assert!(!proven(&["open Notes", last], "screen_change", "confirmed"), "{last}");
+        }
+        assert!(!proven(&["text lofi\n"], "text_value", "confirmed"));
+        assert!(!proven(&["click «Save»", "sleep 1000"], "screen_change", "confirmed"), "a pause proves nothing");
+        // read back by the engine
+        assert!(proven(&["click «City»", "text Chisinau"], "text_value", "confirmed"));
+        assert!(proven(&["set «City» to Chisinau"], "control_state", "confirmed"));
+        assert!(!proven(&["text Chisinau"], "text_value", "uncertain") && !proven(&["set «City» to Chisinau"], "text_value", "uncertain"));
+        assert!(proven(&["click «Display»", "set «Night light» on"], "", "") && proven(&["open Notes"], "", "") && proven(&["scroll 300"], "", ""));
+        assert!(proves_itself(&[], &[]));
+        assert!(look_words(2, "Saved").contains("«Saved»"));
     }
 
     #[test]
