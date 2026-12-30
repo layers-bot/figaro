@@ -1599,8 +1599,10 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
     }
     #[cfg(target_os = "macos")]
     own_tab(|_| false);
-    // "open Calculator", "open youtube": one `open`, no model
-    if let Some(t) = crate::launch::quick(task).filter(|_| !went_on && !crate::compare::on()) {
+    // "open Calculator", "open youtube", "search YouTube for lofi", "open Wi-Fi settings": one
+    // `open`, no model
+    let one_open = || crate::launch::quick(task).map(|t| (t, None)).or_else(|| crate::launch::direct(task).map(|(t, told)| (t, Some(told))));
+    if let Some((t, told)) = (!went_on && !crate::compare::on()).then(one_open).flatten() {
         #[cfg(target_os = "macos")]
         let shown = matches!(&t, crate::launch::Target::Url(url, _) if shown_already(&t, url));
         #[cfg(not(target_os = "macos"))]
@@ -1609,9 +1611,11 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
             Ok(s) => {
                 #[cfg(not(target_os = "windows"))]
                 if let (false, crate::launch::Target::Url(url, _)) = (shown, &t) {
-                    own_tab(|own| own.opened(url, memory::now()));
+                    if url.starts_with("http") {
+                        own_tab(|own| own.opened(url, memory::now()));
+                    }
                 }
-                (true, s)
+                (true, told.unwrap_or(s))
             }
             Err(e) => (false, trf!("Could not open it: {}", e)),
         };

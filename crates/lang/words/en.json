@@ -299,6 +299,19 @@
  "launch.then": [
   "then"
  ],
+ "launch.search": ["search"],
+ "launch.on": ["on", "in"],
+ "launch.for": ["for"],
+ "launch.act": ["open", "play", "click", "press", "send", "tell", "show", "read", "write", "save", "download", "copy", "buy", "order", "like", "subscribe", "pick", "choose", "select", "start", "watch", "give", "find", "add", "share", "go", "take", "put", "compare", "summarize", "listen"],
+ "launch.choose": ["newest", "latest", "last", "first", "best", "cheapest", "oldest", "most"],
+ "launch.settings": ["settings", "preferences"],
+ "launch.settings_filler": ["the", "for", "of", "my", "windows", "system", "mac"],
+ "launch.settings.wifi": ["wi fi", "wifi"],
+ "launch.settings.bluetooth": ["bluetooth"],
+ "launch.settings.display": ["display", "screen"],
+ "launch.settings.sound": ["sound"],
+ "launch.settings.battery": ["battery"],
+ "launch.settings.storage": ["storage"],
  "pilot.admits_short": [
   "left it",
   "left them",

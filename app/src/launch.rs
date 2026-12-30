@@ -1,6 +1,7 @@
 //! Opening apps and web pages without the mouse: one `open` instead of
-//! Spotlight, typing and clicks. The pilot uses it two ways:
+//! Spotlight, typing and clicks. The pilot uses it three ways:
 //! - `quick`: a phrase that only says "open X" is done here, without a model;
+//! - `direct`: a search on a named site or a page of the system settings, done here too;
 //! - `open`: the planner's `{"do":"open …"}` step.
 //!
 //! Apps a person could be tricked into handing over (terminals, password
@@ -8,7 +9,7 @@
 //!
 //! The words people say, in every language, are in `crates/lang/words` under `launch.`.
 
-use crate::trf;
+use crate::{tr, trf};
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::sync::OnceLock;
@@ -147,6 +148,136 @@ pub fn quick(phrase: &str) -> Option<Target> {
     find_app(&what).map(Target::App)
 }
 
+/// Where a search is one address: the site's name as under `launch.site.<name>`, what the person
+/// is told it is, and the address the words go after.
+const SEARCHES: &[(&str, &str, &str)] = &[
+    ("youtube", "YouTube", "https://www.youtube.com/results?search_query="),
+    ("google", "Google", "https://www.google.com/search?q="),
+    ("yandex", "Yandex", "https://yandex.ru/search/?text="),
+    ("github", "GitHub", "https://github.com/search?q="),
+    ("wikipedia", "Wikipedia", ""),
+    ("maps", "Google Maps", "https://www.google.com/maps/search/?api=1&query="),
+];
+
+/// Longer than this it is a task told in words, not something to search for.
+const SEARCH_WORDS: usize = 10;
+
+/// The pages of the system's settings people ask for by name: the words for each are under
+/// `launch.settings.<name>`. On Windows, on macOS.
+const SETTINGS: &[(&str, &str, &str)] = &[
+    ("wifi", "ms-settings:network-wifi", "x-apple.systempreferences:com.apple.wifi-settings-extension"),
+    ("bluetooth", "ms-settings:bluetooth", "x-apple.systempreferences:com.apple.BluetoothSettings"),
+    ("display", "ms-settings:display", "x-apple.systempreferences:com.apple.Displays-Settings.extension"),
+    ("sound", "ms-settings:sound", "x-apple.systempreferences:com.apple.Sound-Settings.extension"),
+    ("battery", "ms-settings:powersleep", "x-apple.systempreferences:com.apple.Battery-Settings.extension"),
+    ("storage", "ms-settings:storagesense", "x-apple.systempreferences:com.apple.settings.Storage"),
+];
+
+/// Is it one of the pages of `SETTINGS`? No other address of that kind is opened from here.
+fn settings_page(url: &str) -> bool {
+    SETTINGS.iter().any(|(_, win, mac)| url == *win || url == *mac)
+}
+
+/// A phrase that is one address in other words: a search on a site, a page of the system's
+/// settings. What to open and what to tell the person once it is open.
+pub fn direct(phrase: &str) -> Option<(Target, String)> {
+    if let Some((name, url, what)) = search(phrase) {
+        return Some((Target::Url(url, browser_in_front()), trf!("Searched {} for “{}”.", name, what)));
+    }
+    let (_, win, mac) = SETTINGS.iter().find(|(n, ..)| Some(*n) == settings_asked(phrase))?;
+    let page = if cfg!(windows) { win } else { mac };
+    Some((Target::Url(page.to_string(), None), tr!("Opened the settings.").into()))
+}
+
+/// "search YouTube for lofi", "search for lofi on YouTube": the site, the address, the words.
+/// None when anything else is asked in the same breath, or when the words need a choice ("the
+/// newest", "this"): there the planner has to look.
+fn search(phrase: &str) -> Option<(&'static str, String, String)> {
+    let raw: Vec<&str> = phrase.split_whitespace().collect();
+    // each word as it is compared, beside the word as it was said: «C++» stays «C++»
+    let mut words: Vec<(String, &str)> = raw.iter().map(|w| (norm(w), *w)).collect();
+    let polite = |w: &str| w.split(' ').all(|x| x.is_empty() || said("polite", x));
+    // «te rog», but not the «te» of «te amo»
+    let run = |it: &mut dyn Iterator<Item = &(String, &str)>| {
+        let run: Vec<&str> = it.map(|(w, _)| w.as_str()).take_while(|w| polite(w)).collect();
+        if run.len() == 1 && (1..=2).contains(&run[0].chars().count()) { 0 } else { run.len() }
+    };
+    let end = run(&mut words.iter().rev());
+    words.truncate(words.len() - end);
+    while words.first().is_some_and(|(w, _)| polite(w) || said("lead_in", w)) {
+        words.remove(0);
+    }
+    if !words.first().is_some_and(|(w, _)| said("search", w)) {
+        return None;
+    }
+    words.remove(0);
+    let start = run(&mut words.iter());
+    words.drain(..start);
+    // a search site named by the words from `at` on, and how many of them: the longest name wins
+    let site_at = |words: &[(String, &str)], at: usize| {
+        (1..=2).rev().filter(|n| at + n <= words.len()).find_map(|n| {
+            let name = words[at..at + n].iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>().join(" ");
+            SEARCHES.iter().find(|(key, ..)| said(&format!("site.{key}"), &name) || said(&format!("on_site.{key}"), &name)).map(|s| (s, n))
+        })
+    };
+    let on = |w: &str| said("on", w);
+    let after = |w: &str| said("for", w);
+    let first_on = usize::from(words.first().is_some_and(|(w, _)| on(w)));
+    let ahead = site_at(&words, first_on).filter(|(_, n)| first_on == 1 || words.get(first_on + n).is_some_and(|(w, _)| after(w)));
+    let (site, mut what) = if let Some((s, n)) = ahead {
+        (s, words[first_on + n..].to_vec())
+    } else {
+        let at = (1..words.len()).rev().find(|&i| on(&words[i].0) && site_at(&words, i + 1).is_some_and(|(_, n)| i + 1 + n == words.len()))?;
+        (site_at(&words, at + 1)?.0, words[..at].to_vec())
+    };
+    if what.first().is_some_and(|(w, _)| after(w)) {
+        what.remove(0);
+    }
+    if what.is_empty() || what.len() > SEARCH_WORDS || site_at(&what, 0).is_some_and(|(_, n)| n == what.len()) {
+        return None;
+    }
+    // another site named as well, another sentence, "then", "and play it", "the newest", "this"
+    let more = what.iter().enumerate().any(|(i, (w, raw))| {
+        let last = i + 1 == what.len();
+        let and = lang::words("pilot.and").contains(&w.as_str());
+        said("then", w)
+            || said("choose", w)
+            || said("needs_screen", w)
+            || (!last && raw.ends_with(['.', ',', ';', ':', '!', '?']))
+            || (and && what.get(i + 1).is_none_or(|(n, _)| said("act", n) || said("open", n) || said("search", n)))
+            || (on(w) && site_at(&what, i + 1).is_some())
+    });
+    if more {
+        return None;
+    }
+    let text = what.iter().map(|(_, raw)| *raw).collect::<Vec<_>>().join(" ");
+    let text = text.trim_matches(|c: char| c.is_whitespace() || ",.;:!?\"“”„«»".contains(c)).to_string();
+    let base = if site.0 == "wikipedia" { format!("https://{}.wikipedia.org/w/index.php?search=", lang::now().code()) } else { site.2.to_string() };
+    (!text.is_empty()).then(|| (site.1, base + &in_address(&text), text))
+}
+
+/// The words as an address takes them: everything but letters, digits and `-._~` as `%XX`, so
+/// that nothing said can end the address or add to it.
+fn in_address(text: &str) -> String {
+    text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{:02X}", b) }).collect()
+}
+
+/// "open the Wi-Fi settings": which page of `SETTINGS`, if the phrase says only that.
+fn settings_asked(phrase: &str) -> Option<&'static str> {
+    let w = norm(phrase);
+    let mut words: Vec<&str> = w.split(' ').filter(|x| !said("polite", x)).collect();
+    while words.first().is_some_and(|x| said("lead_in", x)) {
+        words.remove(0);
+    }
+    if !words.first().is_some_and(|x| said("open", x)) {
+        return None;
+    }
+    let named = words[1..].iter().filter(|x| said("settings", x)).count();
+    let rest: Vec<&str> = words[1..].iter().copied().filter(|x| !said("settings", x) && !said("settings_filler", x)).collect();
+    let rest = rest.join(" ");
+    SETTINGS.iter().map(|(n, ..)| *n).find(|n| named == 1 && said(&format!("settings.{n}"), &rest))
+}
+
 /// The app of "open Notes and write …": it is opened before the planner looks, which saves a
 /// whole round. Only an app by its exact name. Not a browser: the planner opens the page
 /// itself in one step. Not when the rest is about what is on the screen now ("… and write
@@ -230,7 +361,7 @@ pub fn find_app(what: &str) -> Option<App> {
 pub fn open(t: &Target) -> Result<String, String> {
     match t {
         Target::Url(u, browser) => {
-            if !(u.starts_with("https://") || u.starts_with("http://")) {
+            if !(u.starts_with("https://") || u.starts_with("http://") || settings_page(u)) {
                 return Err(format!("only web addresses are opened, not «{}»", u));
             }
             match browser {
@@ -358,12 +489,10 @@ fn run_open(args: &[&str]) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        // only web addresses get here on Windows: no apps are listed
-        let out = std::process::Command::new("cmd").args(["/C", "start", ""]).args(args).output().map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-        Ok(())
+        // only addresses get here on Windows: no apps are listed. Not through `cmd`, which takes
+        // the `&` and `%` of an address for its own
+        let [address] = args else { return Err("only an address is opened here".into()) };
+        crate::desktop::launch(address).map(|_| ())
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -600,6 +729,90 @@ mod tests {
         assert_eq!(what_to_open("start the music"), None);
         assert_eq!(what_to_open("Привет, скажи, пожалуйста, можешь открыть слайдбокс?").as_deref(), Some("слайдбокс"));
         assert_eq!(what_to_open("deschide slidebox").as_deref(), Some("slidebox"));
+    }
+
+    #[test]
+    fn a_search_on_a_named_site_is_one_address() {
+        let url = |said: &str| search(said).map(|(_, url, _)| url);
+        for said in [
+            "search YouTube for lofi beats",
+            "Search for lofi beats on YouTube, please.",
+            "could you search on youtube for lofi beats",
+            "caută pe YouTube lofi beats",
+            "Caută, te rog, lofi beats pe youtube",
+            "поищи на ютубе lofi beats",
+            "Найди lofi beats на YouTube",
+            "busca lofi beats en YouTube",
+            "busca en youtube lofi beats",
+            "cherche lofi beats sur YouTube",
+            "cherche sur YouTube lofi beats, s'il te plaît",
+        ] {
+            assert_eq!(url(said).as_deref(), Some("https://www.youtube.com/results?search_query=lofi%20beats"), "{said}");
+        }
+        for (said, want) in [
+            ("search Google Maps for pizza", "https://www.google.com/maps/search/?api=1&query=pizza"),
+            ("поищи в гугле погоду", "https://www.google.com/search?q=%D0%BF%D0%BE%D0%B3%D0%BE%D0%B4%D1%83"),
+            // nothing said adds to the address or ends it
+            ("search google for C++ & R#1 100%", "https://www.google.com/search?q=C%2B%2B%20%26%20R%231%20100%25"),
+            ("search github for rust \"ui\"|calc", "https://github.com/search?q=rust%20%22ui%22%7Ccalc"),
+            ("busca te amo en YouTube", "https://www.youtube.com/results?search_query=te%20amo"),
+            // «and» between the words of one thing
+            ("search youtube for tom and jerry", "https://www.youtube.com/results?search_query=tom%20and%20jerry"),
+        ] {
+            assert_eq!(url(said).as_deref(), Some(want), "{said}");
+        }
+        for said in [
+            // more is asked than a search
+            "search YouTube for lofi and play the first one",
+            "search youtube for lofi, open the second video",
+            "search youtube for lofi then like it",
+            "search youtube for lofi; close the tab",
+            "caută pe YouTube lofi și pornește primul",
+            "caută pe youtube lofi apoi dă play",
+            "найди на ютубе лофи и включи",
+            "busca lofi en YouTube y abre el primero",
+            "cherche lofi sur YouTube et lance la première",
+            // a choice, or what is on the screen
+            "search YouTube for the newest video of NASA",
+            "найди на ютубе последнее видео NASA",
+            "caută pe Google acest produs",
+            "search google for the selected text",
+            // no site, two sites, nothing to search for
+            "search for lofi beats",
+            "caută contractul",
+            "search youtube",
+            "search on youtube",
+            "search for google on youtube and on github",
+            "search my mail for the invoice",
+        ] {
+            assert_eq!(url(said), None, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_page_of_the_settings_is_opened_by_its_name() {
+        for (said, page) in [
+            ("open Wi-Fi settings", "wifi"),
+            ("Open the settings for Bluetooth, please", "bluetooth"),
+            ("deschide setările Wi-Fi", "wifi"),
+            ("deschide setările de sunet", "sound"),
+            ("открой настройки блютуса", "bluetooth"),
+            ("Открой, пожалуйста, настройки экрана", "display"),
+            ("abre los ajustes de pantalla", "display"),
+            ("abre la configuración de la batería", "battery"),
+            ("ouvre les paramètres de stockage", "storage"),
+            ("ouvre les réglages du Wi-Fi", "wifi"),
+        ] {
+            assert_eq!(settings_asked(said), Some(page), "{said}");
+        }
+        // the settings of what is on the screen, something to do there, not the settings at all
+        for said in ["open settings", "open the settings of this page", "open Wi-Fi settings and turn it off", "turn off Wi-Fi", "open the sound file", "open YouTube settings", "deschide setările contului"] {
+            assert_eq!(settings_asked(said), None, "{said}");
+        }
+        assert!(SETTINGS.iter().all(|(n, win, mac)| settings_page(win) && settings_page(mac) && !lang::words(&format!("launch.settings.{n}")).is_empty()));
+        for no in ["ms-settings:", "ms-settings:workplace", "file:///c:/x", "x-apple.systempreferences:"] {
+            assert!(!settings_page(no), "{no}");
+        }
     }
 
     #[cfg(target_os = "macos")]
