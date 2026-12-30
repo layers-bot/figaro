@@ -5,6 +5,8 @@
 pub const CMD: u16 = 55;
 pub const SHIFT: u16 = 56;
 pub const ESCAPE: u16 = 53;
+pub const CTRL: u16 = 59;
+pub const RIGHT_CTRL: u16 = 62;
 pub const PERIOD: u16 = 47;
 pub const RETURN: u16 = 36;
 

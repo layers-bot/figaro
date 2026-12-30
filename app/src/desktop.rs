@@ -656,6 +656,8 @@ pub mod watch {
     static LAST_KEY: AtomicU64 = AtomicU64::new(0);
     static LAST_ESC: AtomicU64 = AtomicU64::new(0);
     static LAST_OWN_ESC: AtomicU64 = AtomicU64::new(0);
+    static LAST_ESC_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
+    static WORKED_IN: OnceLock<i32> = OnceLock::new();
     static OWN: AtomicU64 = AtomicU64::new(0);
     static FOREIGN: AtomicU64 = AtomicU64::new(0);
 
@@ -693,6 +695,39 @@ pub mod watch {
     /// Escape is the stop key, not just any input: kept apart.
     pub(crate) fn record_escape(own: bool) {
         (if own { &LAST_OWN_ESC } else { &LAST_ESC }).fetch_max(stamp(Instant::now()), Ordering::Relaxed);
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn sort_escape(own: bool, there: bool, control: bool) {
+        if own || escape_stops(there, control) {
+            record_escape(own);
+        } else {
+            LAST_ESC_ELSEWHERE.fetch_max(stamp(Instant::now()), Ordering::Relaxed);
+        }
+    }
+
+    pub fn escape_elsewhere_since(since: Instant) -> bool {
+        LAST_ESC_ELSEWHERE.load(Ordering::Relaxed) > stamp(since)
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn work_in(pid: i32) {
+        let _ = WORKED_IN.set(pid);
+    }
+
+    pub fn person_there() -> bool {
+        #[cfg(target_os = "macos")]
+        return WORKED_IN.get().is_none_or(|pid| crate::engine::macos::is_active(*pid));
+        #[cfg(not(target_os = "macos"))]
+        true
+    }
+
+    pub fn escape_stops(there: bool, control: bool) -> bool {
+        there || control
+    }
+
+    pub fn control_down() -> bool {
+        super::key_down_now(crate::keys::CTRL) || super::key_down_now(crate::keys::RIGHT_CTRL)
     }
 
     /// The person pressed Escape after `since` (only with the tap).
@@ -758,10 +793,10 @@ pub mod watch {
 
 #[cfg(target_os = "macos")]
 mod imp_watch {
-    use super::watch::{note, record, record_escape, Kind, What};
+    use super::watch::{note, person_there, record, sort_escape, Kind, What};
     use core_foundation::base::TCFType;
     use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
-    use core_graphics::event::{CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType, CallbackResult, EventField};
+    use core_graphics::event::{CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType, CallbackResult, EventField};
     use std::sync::atomic::{AtomicPtr, Ordering};
 
     #[link(name = "CoreGraphics", kind = "framework")]
@@ -790,7 +825,9 @@ mod imp_watch {
                     LeftMouseDown | LeftMouseUp | RightMouseDown | RightMouseUp | OtherMouseDown | OtherMouseUp | ScrollWheel => Kind::Click,
                     KeyDown => {
                         if ev.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) == ESCAPE {
-                            record_escape(ev.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) == super::OWN_MARK);
+                            let own = ev.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) == super::OWN_MARK;
+                            let control = ev.get_flags().contains(CGEventFlags::CGEventFlagControl);
+                            sort_escape(own, person_there(), control);
                             return CallbackResult::Keep;
                         }
                         Kind::Keyboard

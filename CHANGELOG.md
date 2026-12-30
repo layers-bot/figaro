@@ -14,6 +14,7 @@ Figaro is no longer stopped by keys that do nothing, and waits its turn when ano
 - A report about a problem now tells whether a click, a scroll or a key stopped the task, never which key.
 - The Stop button now also stops a task that works in one window in the background, and such a task has an icon of its own in the menu bar while it runs. (Mac)
 - Working in the background, Figaro no longer opens other programs in front of you, and no longer copies or pastes through a menu, so what you copied stays yours. (Mac)
+- Esc pressed in another program no longer stops a task that works in one window in the background: there it stops only with Ctrl+Esc, the Stop button, or Esc in the very program Figaro works in. (Mac)
 
 ## 0.4.36 - 2026-12-29
 

@@ -274,7 +274,8 @@ Example, a scenario of many steps at once:
   --app NAME    macOS: work in the front window of NAME (as `figaro --windows`
                 names it), or in the window with that number, in the
                 background, while you work in others; the
-                pointer, the keys and the front window stay yours, Esc stops it
+                pointer, the keys and the front window stay yours; Ctrl+Esc
+                stops it from anywhere, Esc alone only in NAME itself
   --careful     ask for a \"yes\" before every step that cannot be undone, whatever
                 the window says (How it works → When to ask you)
 
@@ -793,6 +794,7 @@ fn in_background(app: &str) -> Result<(), String> {
     };
     // the engine started for this run inherits it, and so do the requests: its own socket
     std::env::set_var("FIGARO_ENGINE_WINDOW", w.id.to_string());
+    crate::desktop::watch::work_in(w.pid);
     let _ = BACKGROUND.set((w.app, w.pid));
     Ok(())
 }
@@ -1149,14 +1151,17 @@ fn watch_esc() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         std::thread::spawn(|| {
-            let (mut looks, mut ours) = (0, false);
+            let (mut looks, mut ours, mut there) = (0, false, true);
             loop {
                 std::thread::sleep(Duration::from_millis(30));
                 looks = if crate::desktop::key_down_now(crate::keys::ESCAPE) { looks + 1 } else { 0 };
                 if looks <= 1 {
                     ours = OWN_ESC.load(Ordering::SeqCst) > 0;
                 }
-                if persons_esc(looks, ours) && BUSY.load(Ordering::SeqCst) && !stopped() {
+                if looks == 0 {
+                    there = crate::desktop::watch::person_there();
+                }
+                if persons_esc(looks, ours) && crate::desktop::watch::escape_stops(there, crate::desktop::watch::control_down()) && BUSY.load(Ordering::SeqCst) && !stopped() {
                     // also at a question: “no” is a word and a button, Esc always stops
                     halt("esc");
                     // the engine stops the step under way; nothing to wait for

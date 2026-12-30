@@ -341,16 +341,22 @@ fn watch_person(ctx: Arc<Ctx>, touch_too: bool) {
     std::thread::spawn(move || {
         let mut last = Instant::now();
         let mut esc_was = false;
+        let mut there = true;
         loop {
             std::thread::sleep(Duration::from_millis(15));
             let since = std::mem::replace(&mut last, Instant::now());
             let tap = watch::active();
             let down = !tap && desktop::key_down_now(crate::keys::ESCAPE);
-            let esc = if tap { watch::escape_since(since) } else { down && !esc_was && !watch::own_escape_recent() };
+            if !tap && !down {
+                there = watch::person_there();
+            }
+            let pressed = down && !esc_was && !watch::own_escape_recent();
+            let stops = pressed && watch::escape_stops(there, watch::control_down());
+            let (esc, elsewhere) = if tap { (watch::escape_since(since), watch::escape_elsewhere_since(since)) } else { (stops, pressed && !stops) };
             esc_was = down;
             let touched = tap && matches!(watch::foreign_since(since), Some(watch::Kind::Click | watch::Kind::Keyboard));
             let mut g = ctx.guard.lock().unwrap();
-            if esc && g.esc_is_free(Instant::now()) {
+            if elsewhere || esc && g.esc_is_free(Instant::now()) {
                 crate::overlay::ink::wipe_seen();
             }
             if let Some(why) = g.poll(Input { esc, touched }, touch_too, Instant::now()) {

@@ -308,6 +308,7 @@ pub fn window_engine_with_stop(id: u32, out_dir: Option<PathBuf>, dry_run: bool,
     let hub = FrameHub::new(Box::new(WindowSource { id, max_w: PICTURE_W, pointer: pointer.clone() }), Clock::new());
     hub.grab_now()?;
     hub.spawn(Duration::from_millis(66));
+    desktop::watch::work_in(w.pid);
     desktop::watch::start();
     let hands = WindowHands { id, ax: MacAx::of_window(id), pointer, stop: stop.clone(), since: Instant::now(), dry_run };
     let cfg = runner::EngineConfig { out_dir, stop, ..Default::default() };
