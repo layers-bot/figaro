@@ -724,10 +724,14 @@ pub mod watch {
 
     /// UI Automation sends this key itself when it presses or focuses a control for us, so
     /// that Windows lets the app come to the front. No keyboard has it (the code is
-    /// reserved), and it is always sent by a program: it is not the person.
-    fn by_ui_automation(vk: u32, flags: u32) -> bool {
+    /// reserved), and it is always sent by a program: it is not the person. A menu bar of the
+    /// older kind (Registry Editor) it opens and closes with keys, Alt+V for View, and these
+    /// carry a mark of its own.
+    fn by_ui_automation(vk: u32, flags: u32, mark: usize) -> bool {
         const RESERVED: u32 = 0xB9;
-        vk == RESERVED && flags & LLKHF_INJECTED != 0
+        /// «MSAA», as the bytes lie in memory.
+        const MENU_KEYS: usize = u32::from_le_bytes(*b"MSAA") as usize;
+        (vk == RESERVED || mark == MENU_KEYS) && flags & LLKHF_INJECTED != 0
     }
 
     /// The key held to speak: speaking to Figaro is not taking over from it.
@@ -778,9 +782,11 @@ pub mod watch {
         if code >= 0 && l != 0 && matches!(w as u32, WM_KEYDOWN | WM_SYSKEYDOWN) {
             let k = &*(l as *const KBDLLHOOKSTRUCT);
             let own = k.dwExtraInfo == crate::desktop::OWN_MARK as usize;
-            if k.vkCode == 0x1B {
+            if by_ui_automation(k.vkCode, k.flags, k.dwExtraInfo) {
+                // ours, though Windows pressed it
+            } else if k.vkCode == 0x1B {
                 record_escape(own);
-            } else if !by_ui_automation(k.vkCode, k.flags) && !speaking(k.vkCode, k.scanCode, &TALK.each_ref().map(|t| t.load(Ordering::Relaxed))) {
+            } else if !speaking(k.vkCode, k.scanCode, &TALK.each_ref().map(|t| t.load(Ordering::Relaxed))) {
                 if !own && modifier(k.vkCode) != 0 {
                     HELD.fetch_or(modifier(k.vkCode), Ordering::Relaxed);
                 } else if !elsewhere(k.vkCode) {
@@ -825,10 +831,13 @@ pub mod watch {
     mod tests {
         #[test]
         fn the_key_ui_automation_sends_is_not_the_person() {
-            assert!(super::by_ui_automation(0xB9, 0x10));
+            assert!(super::by_ui_automation(0xB9, 0x10, 0));
             // from a real keyboard, or any other key a program sends (a remote desktop)
-            assert!(!super::by_ui_automation(0xB9, 0));
-            assert!(!super::by_ui_automation(0x41, 0x10));
+            assert!(!super::by_ui_automation(0xB9, 0, 0));
+            assert!(!super::by_ui_automation(0x41, 0x10, 0));
+            // Alt and V, as a menu bar of the older kind is opened for us
+            assert!(super::by_ui_automation(0xA4, 0x30, 0x4141_534D) && super::by_ui_automation(0x56, 0x30, 0x4141_534D));
+            assert!(!super::by_ui_automation(0x56, 0x20, 0x4141_534D), "a real keyboard sends no mark that counts");
         }
 
         #[test]
