@@ -2600,7 +2600,15 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
         // the screen after the earlier rounds was seen before this «done», and the engine has read
         // each control set now: nothing is left to look at
         let seen_already = plan.steps.iter().all(only_sets);
-        if let (Some(summary), true) = (&plan.done, all_ran && !plan.failed && !seen_already && !tested && (!todo.is_empty() || busy_rounds >= CHECKED_FROM_ROUND || plan.steps.len() >= CHECKED_FROM_STEPS || saves(task)) && (checks < MAX_CHECKS || (unproven && checks == MAX_CHECKS)) && round < o.rounds) {
+        let long_way = !todo.is_empty() || busy_rounds >= CHECKED_FROM_ROUND;
+        let whole_check = plan.done.is_some() && all_ran && !plan.failed && !seen_already && !tested && (long_way || plan.steps.len() >= CHECKED_FROM_STEPS || saves(task)) && (checks < MAX_CHECKS || (unproven && checks == MAX_CHECKS)) && round < o.rounds;
+        let short_look = plan.done.is_some() && all_ran && !plan.failed && !tested && !proves_itself(&plan.steps, &results) && looks_at_end < MAX_LOOKS_AT_END && checks == 0 && round < o.rounds;
+        // the switch itself or the disk may tell what the model would be asked to look for
+        let by = if (whole_check || short_look) && checks == 0 { proven_here(task, &plan.steps, &shown, &results, &frame, &files, task_began, whole_check, long_way) } else { None };
+        if let Some(by) = by {
+            emit(json!({"type": "proven", "by": by}));
+        }
+        if let (Some(summary), true) = (&plan.done, whole_check && by.is_none()) {
             checks += 1;
             acted = false;
             emit(json!({"type": "check", "claimed": summary}));
@@ -2612,7 +2620,7 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
         }
         // a short task: written before the last step ran, «done» is a guess, unless that step
         // tells by itself that it worked
-        if let (Some(summary), true) = (&plan.done, all_ran && !plan.failed && !tested && !proves_itself(&plan.steps, &results) && looks_at_end < MAX_LOOKS_AT_END && checks == 0 && round < o.rounds) {
+        if let (Some(summary), true) = (&plan.done, short_look && by.is_none()) {
             looks_at_end += 1;
             acted = false;
             emit(json!({"type": "check", "claimed": summary, "short": true}));
@@ -4069,6 +4077,124 @@ fn proves_itself(steps: &[Value], results: &[Value]) -> bool {
         "text" => !steps[k]["do"].as_str().is_some_and(|d| d.contains('\n') || d.contains("\\n")) && read_back(),
         _ => false,
     }
+}
+
+/// Is what came of these steps certain without asking the model? By what it is known, if so.
+/// `whole`: the check of a whole task would come next, not the short look at its last step.
+#[allow(clippy::too_many_arguments)]
+fn proven_here(task: &str, steps: &[Value], shown: &[Value], results: &[Value], before: &Value, files: &crate::files::Files, began: std::time::SystemTime, whole: bool, long_way: bool) -> Option<&'static str> {
+    if stopped() {
+        return None;
+    }
+    // the cheap questions first: a look at the screen only when its answer can settle it
+    let controls = controls_may_tell(steps, shown, results, before, whole);
+    let path = if long_way { None } else { file_may_tell(task, steps, shown, results) };
+    if !controls && path.is_none() {
+        return None;
+    }
+    // the last step is still being drawn, and a switch may jump back
+    std::thread::sleep(Duration::from_millis(400));
+    let now = observe().ok()?;
+    if controls && switched(shown, before, &now) {
+        return Some("control");
+    }
+    path.filter(|p| files.just_saved(p, began).is_some() && titled_after(p, &now)).map(|_| "file")
+}
+
+/// Pauses and looks, which change nothing.
+fn idle(step: &Value) -> bool {
+    matches!(step["do"].as_str().unwrap_or("").split_whitespace().next().unwrap_or(""), "sleep" | "wait" | "look" | "move" | "release")
+}
+
+/// What the engine read back after step `k`, counted from 0: the detail of that check.
+fn read_back<'a>(results: &'a [Value], k: usize, kind: &str) -> Option<&'a str> {
+    let r = results.iter().find(|r| r["type"] == "result" && r["step"].as_u64() == Some(k as u64 + 1))?;
+    r["checks"].as_array()?.iter().find(|c| c["kind"] == kind && c["verdict"] == "confirmed").map(|c| c["detail"].as_str().unwrap_or(""))
+}
+
+/// The switch or check box this click was for, as the list of `frame` has it: only one is called
+/// so, and the list says whether it is on.
+fn switch_of<'a>(click: &Value, frame: &'a Value) -> Option<(&'a Value, bool)> {
+    let e = &click["element"];
+    let title = e["title"].as_str().filter(|t| !t.is_empty())?;
+    let mut same = frame["elements"].as_array()?.iter().filter(|x| x["title"] == title && (e["role"].is_null() || x["role"] == e["role"]));
+    let one = same.next().filter(|_| same.next().is_none())?;
+    match one["state"].as_str()?.split(',').next()? {
+        "on" => Some((one, true)),
+        "off" => Some((one, false)),
+        _ => None,
+    }
+}
+
+/// Can the controls themselves tell that every one of these steps worked? Each is a control the
+/// engine read back, or a click on a switch whose state the planner had in its list.
+fn controls_may_tell(steps: &[Value], shown: &[Value], results: &[Value], before: &Value, whole: bool) -> bool {
+    let mut any = false;
+    let all = steps.iter().enumerate().filter(|(_, s)| !idle(s)).all(|(k, s)| {
+        let what = s["do"].as_str().unwrap_or("").trim_start();
+        match what.split_whitespace().next().unwrap_or("") {
+            // «it is …»: chosen from a list. A text in a field may still wait for Return
+            "set" => {
+                any = true;
+                only_sets(s) || read_back(results, k, "control_state").is_some_and(|d| d.starts_with("it is «"))
+            }
+            "click" => {
+                any = true;
+                shown.get(k).is_some_and(|c| switch_of(c, before).is_some())
+            }
+            "scroll" => !whole,
+            "text" => !whole && !what.contains('\n') && !what.contains("\\n") && read_back(results, k, "text_value").is_some(),
+            _ => false,
+        }
+    });
+    any && all
+}
+
+/// Is every switch clicked the other way round now, in the same window? One clicked twice is
+/// where it was, and then nothing is proven.
+fn switched(shown: &[Value], before: &Value, now: &Value) -> bool {
+    let place = |f: &Value| ["app", "window_title"].map(|k| f["ax"][k].clone());
+    let clicked = |s: &&Value| s["do"].as_str().is_some_and(|d| d.trim_start().starts_with("click"));
+    place(before) == place(now)
+        && shown.iter().filter(clicked).all(|c| matches!((switch_of(c, before), switch_of(c, now)), (Some((a, was)), Some((b, is))) if was != is && a["role"] == b["role"]))
+}
+
+/// The file these steps save, when the disk can tell the rest: nothing but typing and saving, under
+/// the very name and in the very folder the task gives, and the task asks for nothing after that.
+fn file_may_tell<'a>(task: &str, steps: &'a [Value], shown: &[Value], results: &[Value]) -> Option<&'a str> {
+    let mut paths = steps.iter().filter_map(path_typed);
+    let path = paths.next().filter(|_| paths.next().is_none())?;
+    let saving = |s: &str| lang::words("pilot.save").iter().any(|w| s.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|x| x.starts_with(w)));
+    let plain = steps.iter().enumerate().filter(|(_, s)| !idle(s)).all(|(k, s)| {
+        let what = s["do"].as_str().unwrap_or("").trim();
+        let (verb, rest) = what.split_once(' ').unwrap_or((what, ""));
+        match verb {
+            "text" => path_typed(s).is_some() || read_back(results, k, "text_value").is_some(),
+            "key" => matches!(rest.trim(), "ctrl+s" | "cmd+s" | "ctrl+shift+s" | "cmd+shift+s" | "return" | "enter"),
+            "menu" => saving(rest),
+            "click" => shown.get(k).and_then(|c| c["element"]["title"].as_str()).is_some_and(saving),
+            _ => false,
+        }
+    });
+    let mut parts = path.rsplit(['/', '\\']).map(str::to_lowercase);
+    let (name, folder) = (parts.next()?, parts.next().filter(|f| !f.is_empty() && f != "~")?);
+    let said = task.to_lowercase();
+    let end = |w: &str| said.rfind(w).map(|at| at + w.len());
+    let last = end(&name)?.max(end(&folder)?);
+    let rest = said[last..].split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).count();
+    (plain && rest == 0).then_some(path)
+}
+
+/// Does the window in front show this very file? A program names its window after the document it
+/// has just saved; another document or a question of the program has another title.
+fn titled_after(path: &str, now: &Value) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
+    let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
+    let title = now["ax"]["window_title"].as_str().unwrap_or("").to_lowercase();
+    // a word of its own: «plan» is not «plan 2» nor «floorplan»
+    let Some(rest) = title.trim_start_matches(['*', '•', '●', ' ']).strip_prefix(stem) else { return false };
+    let rest = name.strip_prefix(stem).and_then(|ext| rest.strip_prefix(ext)).unwrap_or(rest);
+    !stem.is_empty() && !title.starts_with(['*', '•', '●']) && (rest.is_empty() || [" -", " –", " —", " |"].iter().any(|d| rest.starts_with(d)))
 }
 
 /// A done line that is sent back to be checked against the screen, however short the task.
@@ -8061,6 +8187,69 @@ mod tests {
         assert!(admits_short("Done, but I left the titles in the theme colour."));
         for s in ["Презентация готова, файл сохранён в Документы.", "Ничего не осталось: всё сделано.", "All eight slides are there."] {
             assert!(!admits_short(s), "{}", s);
+        }
+    }
+
+    #[test]
+    fn a_switch_tells_itself_that_it_was_turned() {
+        let screen = |title: &str, dark: &str, sound: &str| {
+            json!({"ax": {"app": "Settings", "window_title": title}, "elements": [
+                {"role": "AXCheckBox", "title": "Dark theme", "state": dark}, {"role": "AXCheckBox", "title": "Sound", "state": sound},
+                {"role": "AXButton", "title": "Save", "state": ""}]})
+        };
+        let click = |name: &str, role: &str| json!({"do": "click 10,10", "element": {"title": name, "role": role}});
+        let (dark, sound, save) = (click("Dark theme", "AXCheckBox"), click("Sound", "AXCheckBox"), click("Save", "AXButton"));
+        let ran = |n: usize| (1..=n).map(|k| json!({"type": "result", "step": k, "status": "succeeded", "checks": []})).collect::<Vec<Value>>();
+        let before = screen("Appearance", "off", "on");
+        let told = |steps: &[Value], now: &Value| [true, false].map(|whole| controls_may_tell(steps, steps, &ran(steps.len()), &before, whole) && switched(steps, &before, now));
+        let one = std::slice::from_ref(&dark);
+        assert_eq!(told(one, &screen("Appearance", "on", "on")), [true; 2]);
+        assert_eq!(told(&[dark.clone(), json!({"do": "sleep 300"}), sound.clone()], &screen("Appearance", "on", "off, disabled")), [true; 2]);
+        // it did not turn, only one of two did, it is neither, the window is another one, it is gone
+        assert_eq!(told(one, &before), [false; 2]);
+        assert_eq!(told(&[dark.clone(), sound.clone()], &screen("Appearance", "on", "on")), [false; 2]);
+        assert_eq!(told(one, &screen("Appearance", "mixed", "on")), [false; 2]);
+        assert_eq!(told(one, &screen("Restart now?", "on", "on")), [false; 2]);
+        assert_eq!(told(one, &json!({"ax": before["ax"], "elements": []})), [false; 2]);
+        // turned there and back
+        assert_eq!(told(&[dark.clone(), dark.clone()], &before), [false; 2]);
+        // a button has no state, a key may do anything, and a point names nothing
+        for other in [save, json!({"do": "key return"}), json!({"do": "click 10,10"}), json!({"do": "open Notes"}), json!({"do": "set «Name» to Anna"})] {
+            assert_eq!(told(&[other.clone(), dark.clone()], &screen("Appearance", "on", "on")), [false; 2], "{other}");
+        }
+        // two of that name: which one was meant is not known
+        let mut twice = before.clone();
+        twice["elements"].as_array_mut().unwrap().push(json!({"role": "AXCheckBox", "title": "Dark theme", "state": "off"}));
+        assert!(!controls_may_tell(one, one, &ran(1), &twice, false));
+        // an item chosen from a list and read back; a text in a field waits for more
+        let set = [json!({"do": "set «Alignment» to Left"})];
+        let back = |detail: &str| vec![json!({"type": "result", "step": 1, "status": "succeeded", "checks": [{"kind": "control_state", "verdict": "confirmed", "detail": detail}]})];
+        assert!(controls_may_tell(&set, &set, &back("it is «Left»"), &before, true));
+        assert!(!controls_may_tell(&set, &set, &back("the field has the text"), &before, true));
+        assert!(!controls_may_tell(&[], &[], &[], &before, true));
+    }
+
+    #[test]
+    fn a_saved_file_tells_itself_only_when_nothing_is_open() {
+        let step = |d: &str| json!({"do": d});
+        let save = [step("key ctrl+s"), step(r"text C:\Work\Reports\plan.txt"), step("key return")];
+        let tells = |task: &str, steps: &[Value]| file_may_tell(task, steps, steps, &[]).is_some();
+        assert!(tells("Save this as plan.txt in Reports", &save));
+        assert!(tells(r"Save the note as C:\Work\Reports\plan.txt.", &save));
+        // another name, another folder or none named, and more to do after it
+        assert!(!tells("Save this as plan.pdf in Reports", &save));
+        assert!(!tells("Save this as plan.txt in Letters", &save));
+        assert!(!tells("Save this as plan.txt", &save));
+        assert!(!tells("Save this as plan.txt in Reports and mail it to Anna", &save));
+        // a step whose effect nobody saw
+        assert!(!tells("Save this as plan.txt in Reports", &[&[step("key ctrl+a"), step("key delete")], &save[..]].concat()));
+        assert!(!tells("Write «hello», save as plan.txt in Reports", &[&[step("text hello")], &save[..]].concat()));
+        let front = |title: &str| titled_after(r"C:\Work\Reports\plan.txt", &json!({"ax": {"window_title": title}}));
+        for yes in ["plan.txt - Notepad", "plan - Word", "Plan", "plan.txt — Edited"] {
+            assert!(front(yes), "{yes}");
+        }
+        for no in ["plan 2 - Word", "planner.txt - Notepad", "floorplan.txt", "*plan.txt - Notepad", "Save As", "Untitled - Notepad", "plan.txt.bak - Notepad", ""] {
+            assert!(!front(no), "{no}");
         }
     }
 

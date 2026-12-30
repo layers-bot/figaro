@@ -197,7 +197,9 @@ fn state(e: &UIElement, role: &str) -> String {
         let rest = state_words(e.is_enabled().ok(), None, None);
         return range_words(v, min, max) + if rest.is_empty() { "" } else { ", " } + &rest;
     }
-    let toggled = (role == "AXCheckBox").then(|| e.get_pattern::<UITogglePattern>().ok()?.get_toggle_state().ok()).flatten().map(|t| t as i64);
+    // the switches of Windows' own Settings are listed as buttons that can be turned on and off
+    let turns = role == "AXCheckBox" || (role == "AXButton" && flag(e, UIProperty::IsTogglePatternAvailable));
+    let toggled = turns.then(|| e.get_pattern::<UITogglePattern>().ok()?.get_toggle_state().ok()).flatten().map(|t| t as i64);
     let selected = matches!(role, "AXRadioButton" | "AXTab" | "AXCell" | "AXRow").then(|| e.get_pattern::<UISelectionItemPattern>().ok()?.is_selected().ok()).flatten();
     state_words(e.is_enabled().ok(), toggled, selected)
 }

@@ -11,6 +11,11 @@ Figaro is no longer stopped by keys that do nothing, and waits its turn when ano
 - “Search YouTube for …”, “search for … on Google Maps” or “open the Wi-Fi settings” is done at once, without asking the AI: YouTube, Google, Yandex, GitHub, Wikipedia and Google Maps; Wi-Fi, Bluetooth, display, sound, battery and storage. In all five languages. (Mac and Windows)
 - “Open …” is understood in Spanish and French too without asking the AI.
 
+### Better
+
+- After turning a switch, choosing from a list or saving a file under the name you gave, Figaro sees for itself that it worked and finishes sooner. When it is not sure, it still checks as before.
+- Figaro sees whether a switch in Windows' own settings is on or off, and turns it without guessing. (Windows)
+
 ### Fixed
 
 - Shift, Ctrl or Alt pressed alone, a change of the keyboard's language, the volume and media keys and Caps Lock no longer stop Figaro's task. If you hold Ctrl or Shift, Figaro waits with its click until you let go. (Windows)
