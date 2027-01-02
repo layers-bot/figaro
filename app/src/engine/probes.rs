@@ -229,6 +229,16 @@ pub fn shortcut_is(s: &Shortcut, key: &str, mods: i64) -> bool {
     mods & 8 == 0 && key.to_lowercase() == s.key && (mods & 1 != 0) == s.shift && (mods & 2 != 0) == s.alt && (mods & 4 != 0) == s.ctrl
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub fn takes_clipboard(id: &str, key: &str, mods: i64) -> bool {
+    let by_action = ["cut", "copy", "paste"].iter().any(|w| id.strip_prefix(w).is_some_and(|rest| rest.starts_with(|c: char| c == ':' || c.is_ascii_uppercase())));
+    by_action || match key.to_lowercase().as_str() {
+        "c" | "x" => mods == 0,
+        "v" => mods & 12 == 0,
+        _ => false,
+    }
+}
+
 /// names. A whole path is matched from the top, a shorter one by its end: `New Slide`
 /// finds `Insert > New Slide`. Several fit: the one the path names whole, or an error.
 #[cfg_attr(target_os = "windows", allow(dead_code))]
@@ -763,6 +773,16 @@ mod hit_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_menu_item_of_the_clipboard_is_known_in_any_language() {
+        for (id, key, mods) in [("copy:", "", 0), ("cut:", "", 0), ("pasteAsPlainText:", "", 0), ("copyLink:", "", 0), ("", "C", 0), ("", "x", 0), ("", "V", 0), ("", "V", 1), ("", "V", 3)] {
+            assert!(takes_clipboard(id, key, mods), "{id} {key} {mods}");
+        }
+        for (id, key, mods) in [("", "", 0), ("saveDocument:", "S", 0), ("orderFrontColorPanel:", "C", 1), ("copyright:", "", 0), ("", "X", 1), ("", "V", 8), ("", "V", 4)] {
+            assert!(!takes_clipboard(id, key, mods), "{id} {key} {mods}");
+        }
+    }
 
     #[test]
     fn a_slider_says_where_it_came_to() {

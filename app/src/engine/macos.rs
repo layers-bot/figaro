@@ -495,10 +495,17 @@ fn press_on(el: Option<Owned>, pt: (f64, f64), role: &str) -> Result<(), String>
 /// down and logging out are not the app's own work. Says what was pressed.
 pub fn menu_at(path: &[String]) -> Result<String, String> {
     MacAx::trusted()?;
-    menu_of(front_pid().ok_or("No app is in front.")?, path)
+    menu_of(front_pid().ok_or("No app is in front.")?, path, true)
 }
 
-pub fn menu_of(pid: i32, path: &[String]) -> Result<String, String> {
+pub const CLIPBOARD: &str = "The clipboard is the person's while they work: type the text instead of pasting it.";
+
+fn takes_clipboard(item: AXUIElementRef) -> bool {
+    let text = |name: &str| attr_string(item, name).unwrap_or_default();
+    super::probes::takes_clipboard(&text("AXIdentifier"), &text("AXMenuItemCmdChar"), attr_int(item, "AXMenuItemCmdModifiers").unwrap_or(0))
+}
+
+pub fn menu_of(pid: i32, path: &[String], clipboard: bool) -> Result<String, String> {
     if let Some(f) = bundle_of(pid).and_then(|b| crate::forbidden::name(&b)) {
         return Err(format!("{} is not worked in.", f));
     }
@@ -517,6 +524,9 @@ pub fn menu_of(pid: i32, path: &[String]) -> Result<String, String> {
     let i = super::probes::menu_item(&paths, path)?;
     let (item, names) = &items[i];
     let named = names.join(" > ");
+    if !clipboard && takes_clipboard(item.0) {
+        return Err(CLIPBOARD.into());
+    }
     if attr_bool(item.0, "AXEnabled") == Some(false) {
         return Err(format!("«{}» is greyed out now: the app does not allow it here.", named));
     }
@@ -1249,6 +1259,20 @@ impl MacAx {
     }
     pub fn of_window(id: u32) -> Self {
         MacAx { window: Some(id), ..Self::new() }
+    }
+
+    pub fn spares_clipboard(&self, pt: (f64, f64)) -> Result<(), String> {
+        let app = self.place()?.app;
+        let mut out: AXUIElementRef = std::ptr::null();
+        if unsafe { AXUIElementCopyElementAtPosition(app.0, pt.0 as f32, pt.1 as f32, &mut out) } != 0 || out.is_null() {
+            return Ok(());
+        }
+        let el = Owned(out);
+        unsafe { AXUIElementSetMessagingTimeout(el.0, AX_TIMEOUT_S) };
+        match nearest(&el, |_, r| r == "AXMenuItem").filter(|i| takes_clipboard(i.0)) {
+            Some(_) => Err(CLIPBOARD.into()),
+            None => Ok(()),
+        }
     }
 
     pub fn press_here(&self, pt: (f64, f64), role: &str) -> Result<(), String> {

@@ -678,7 +678,17 @@ mod tests {
         hands.glide((50.0, 50.0)).unwrap();
         assert!(!crate::desktop::watch::escape_since(hands.since), "it does not stop the next one");
         tick();
-        crate::desktop::watch::record_escape(false);
+        use crate::desktop::watch::{escape_elsewhere_since, sort_escape};
+        sort_escape(false, false, false);
+        assert!(!crate::desktop::watch::escape_since(hands.since), "pressed in another program it does not either");
+        assert!(escape_elsewhere_since(hands.since), "but it is seen, for a drawing");
+        sort_escape(true, false, false);
+        assert!(!crate::desktop::watch::escape_since(hands.since), "nor does our own");
+        sort_escape(false, false, true);
+        assert!(crate::desktop::watch::escape_since(hands.since), "with Ctrl it does from anywhere");
+        hands.arm(Instant::now());
+        tick();
+        sort_escape(false, true, false);
         assert!(crate::desktop::watch::escape_since(hands.since), "pressed on the way it does");
     }
 

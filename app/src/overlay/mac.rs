@@ -1279,7 +1279,7 @@ pub fn run(act: Arc<Mutex<Activity>>, cursor: bool, apart: bool, stop: impl Fn()
             return None;
         }
         // asked once per stretch of work
-        b.filter(|_| !*ear.get_or_insert_with(crate::ear::is_running))
+        b.filter(|_| crate::engine::daemon::window().is_some() || !*ear.get_or_insert_with(crate::ear::is_running))
     };
     let mut drop = drop_of(act, move || cursor && (!apart || CHOSEN.load(Ordering::Relaxed)));
     let mut easel = super::ink::Easel::<super::ink_mac::MacPane>::default();

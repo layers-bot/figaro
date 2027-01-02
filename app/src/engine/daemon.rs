@@ -341,16 +341,22 @@ fn watch_person(ctx: Arc<Ctx>, touch_too: bool) {
     std::thread::spawn(move || {
         let mut last = Instant::now();
         let mut esc_was = false;
+        let mut there = true;
         loop {
             std::thread::sleep(Duration::from_millis(15));
             let since = std::mem::replace(&mut last, Instant::now());
             let tap = watch::active();
             let down = !tap && desktop::key_down_now(crate::keys::ESCAPE);
-            let esc = if tap { watch::escape_since(since) } else { down && !esc_was && !watch::own_escape_recent() };
+            if !tap && !down {
+                there = watch::person_there();
+            }
+            let pressed = down && !esc_was && !watch::own_escape_recent();
+            let stops = pressed && watch::escape_stops(there, watch::control_down());
+            let (esc, elsewhere) = if tap { (watch::escape_since(since), watch::escape_elsewhere_since(since)) } else { (stops, pressed && !stops) };
             esc_was = down;
             let touched = tap && matches!(watch::foreign_since(since), Some(watch::Kind::Click | watch::Kind::Keyboard));
             let mut g = ctx.guard.lock().unwrap();
-            if esc && g.esc_is_free(Instant::now()) {
+            if elsewhere || esc && g.esc_is_free(Instant::now()) {
                 crate::overlay::ink::wipe_seen();
             }
             if let Some(why) = g.poll(Input { esc, touched }, touch_too, Instant::now()) {
@@ -1100,8 +1106,31 @@ pub(crate) fn tell_speech(ear: impl Fn() -> Ear + Send + 'static) {
 /// The person clicked “Esc to stop” in the menu bar.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) fn press_stop() {
-    if let Some(mut s) = connect() {
-        let _ = s.write_all(line(&serde_json::json!({"cmd": "stop", "why": "button"})).as_bytes());
+    stop_all(&engines(socket_path(), &support_dir()));
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn engines(own: PathBuf, dir: &std::path::Path) -> Vec<PathBuf> {
+    let found = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+    let of_window = |p: &PathBuf| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("engine-window-") && n.ends_with(".sock"));
+    let mut all: Vec<PathBuf> = found.filter(|p| of_window(p) && *p != own).collect();
+    all.insert(0, own);
+    all
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn stop_all(sockets: &[PathBuf]) {
+    let ask = line(&serde_json::json!({"cmd": "stop", "why": "button"}));
+    let told: Vec<UnixStream> = sockets
+        .iter()
+        .filter_map(|p| {
+            let mut s = UnixStream::connect(p).ok()?;
+            s.write_all(ask.as_bytes()).ok()?;
+            Some(s)
+        })
+        .collect();
+    for s in told {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
         let _ = BufReader::new(s).read_line(&mut String::new());
     }
 }
@@ -1276,6 +1305,45 @@ mod tests {
     use super::super::world::{Shared, World, WorldAx, WorldHands, WorldOcr, WorldSource};
     use super::super::{frames::FrameHub, Clock};
     use super::*;
+
+    #[test]
+    fn stop_reaches_the_engine_of_every_window() {
+        let dir = std::env::temp_dir().join(format!("figaro-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("engine.sock");
+        let (heard, asked) = mpsc::channel();
+        for (name, answers) in [("engine.sock", true), ("engine-window-7.sock", false), ("engine-window-8.sock", true)] {
+            let l = UnixListener::bind(dir.join(name)).unwrap();
+            let heard = heard.clone();
+            std::thread::spawn(move || {
+                let mut s = l.incoming().next().unwrap().unwrap();
+                let mut ask = String::new();
+                BufReader::new(s.try_clone().unwrap()).read_line(&mut ask).unwrap();
+                heard.send((name, ask)).unwrap();
+                if answers {
+                    let _ = s.write_all(b"{}\n");
+                } else {
+                    std::thread::sleep(Duration::from_secs(6));
+                }
+            });
+        }
+        std::fs::write(dir.join("engine-window-9.sock"), "").unwrap();
+        std::fs::write(dir.join("engine-window-8.pid"), "1").unwrap();
+        let all = engines(main.clone(), &dir);
+        assert_eq!((all.len(), &all[0]), (4, &main), "{all:?}");
+        let began = Instant::now();
+        stop_all(&all);
+        assert!(began.elapsed() < Duration::from_secs(5), "a silent engine must not hold the button");
+        let mut names: Vec<&str> = (0..3).map(|_| asked.recv_timeout(Duration::from_secs(5)).unwrap()).map(|(name, ask)| {
+            let v: serde_json::Value = serde_json::from_str(&ask).unwrap();
+            assert_eq!((v["cmd"].as_str(), v["why"].as_str()), (Some("stop"), Some("button")), "{name}");
+            name
+        }).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["engine-window-7.sock", "engine-window-8.sock", "engine.sock"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The daemon on the synthetic desktop: the real connections, no real input.
     fn daemon() -> (Arc<Ctx>, Shared) {

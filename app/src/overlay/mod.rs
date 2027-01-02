@@ -175,6 +175,7 @@ impl Banner {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn text(self) -> &'static str {
         match self {
+            Banner::Active if crate::engine::daemon::window().is_some() => tr!("Ctrl+Esc to stop"),
             Banner::Active => tr!("Esc to stop"),
             Banner::Stopped => tr!("Stopped"),
         }
@@ -183,6 +184,7 @@ impl Banner {
     #[cfg(target_os = "macos")]
     pub fn hint(self) -> &'static str {
         match self {
+            Banner::Active if crate::engine::daemon::window().is_some() => tr!("The agent works in one window. To stop it, press Ctrl+Esc or click here"),
             Banner::Active => tr!("The agent is in control. To stop it, press Esc or click here"),
             Banner::Stopped => tr!("Stopped, you are in control"),
         }
