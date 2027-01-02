@@ -12,6 +12,9 @@ Figaro is no longer stopped by keys that do nothing, and waits its turn when ano
 - When another agent is using the screen at that moment, Figaro waits up to a minute for its turn instead of giving up the task.
 - The sounds of dictation no longer fall silent after Figaro has run for several days. (Mac)
 - A report about a problem now tells whether a click, a scroll or a key stopped the task, never which key.
+- A menu Figaro opens or chooses from in an older program, as in Registry Editor, no longer stops its own task with “you clicked or pressed a key”. (Windows)
+- In a short task Figaro no longer says “done” before it has seen what its last click or key did: if the program asks something or shows an error, it finishes the work first.
+- Asked to read something and also do something with it, “read this letter and archive it”, Figaro does both, and no longer stops after telling what it read.
 - The Stop button now also stops a task that works in one window in the background, and such a task has an icon of its own in the menu bar while it runs. (Mac)
 - Working in the background, Figaro no longer opens other programs in front of you, and no longer copies or pastes through a menu, so what you copied stays yours. (Mac)
 - Esc pressed in another program no longer stops a task that works in one window in the background: there it stops only with Ctrl+Esc, the Stop button, or Esc in the very program Figaro works in. (Mac)

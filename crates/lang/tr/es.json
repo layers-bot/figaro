@@ -992,6 +992,7 @@
  "a task is being done: try again when it is over": "se está haciendo una tarea: vuelve a intentarlo cuando termine",
  "about {}% {}": "unos {} % {}",
  "act in {}": "actuar en {}",
+ "added: {}": "añadido: {}",
  "address “{}”": "dirección «{}»",
  "always": "siempre",
  "an uncompressed 16-bit WAV (PCM) is needed": "hace falta un WAV de 16 bits sin comprimir (PCM)",

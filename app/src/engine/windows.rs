@@ -736,6 +736,7 @@ pub fn menu_at(path: &[String]) -> Result<String, String> {
                 close(&mut opened);
                 return Err(format!("«{}» is greyed out now: the app does not allow it here.", went.join(" > ")));
             }
+            let _ours = crate::desktop::Pressing::begin();
             let pressed = item.get_pattern::<UIInvokePattern>().and_then(|p| p.invoke());
             if pressed.is_err() {
                 close(&mut opened);
@@ -991,6 +992,7 @@ pub fn press_at(pt: (f64, f64), role: &str) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         com_here();
+        let _ours = crate::desktop::Pressing::begin();
         let _ = tx.send(press.run().map_err(|e| (e.code(), e.to_string())));
     });
     let begun = Instant::now();
