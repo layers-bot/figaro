@@ -696,7 +696,7 @@ fn vk(code: u16) -> Option<(u16, bool)> {
 /// `dwExtraInfo`. Escape is recorded apart: it is the stop key.
 pub mod watch {
     use crate::desktop::watch::{note, record, record_escape, Kind, What};
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -704,18 +704,55 @@ pub mod watch {
         WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_XBUTTONUP,
     };
 
+    /// Presses through UI Automation going on now, and until when the input of the last one may
+    /// still arrive, in ms of `GetTickCount64`.
+    static PRESSES: AtomicU32 = AtomicU32::new(0);
+    static PRESSED_UNTIL: AtomicU64 = AtomicU64::new(0);
+    const AFTER_PRESS_MS: u64 = 300;
+
+    fn now_ms() -> u64 {
+        // SAFETY: the call takes nothing and cannot fail.
+        unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+    }
+
+    /// Held while a control is pressed through UI Automation: an item of an older menu Windows
+    /// presses with the mouse itself, and such a click carries no mark.
+    pub struct Pressing(());
+
+    impl Pressing {
+        pub fn begin() -> Pressing {
+            PRESSES.fetch_add(1, Ordering::SeqCst);
+            Pressing(())
+        }
+    }
+
+    impl Drop for Pressing {
+        fn drop(&mut self) {
+            PRESSED_UNTIL.fetch_max(now_ms() + AFTER_PRESS_MS, Ordering::SeqCst);
+            PRESSES.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Is a click without our mark the one Windows makes for us? Only one a program sent: a
+    /// hand on the mouse always counts.
+    fn for_our_press(injected: bool, presses: u32, until: u64, now: u64) -> bool {
+        injected && (presses > 0 || now < until)
+    }
+
     unsafe extern "system" fn on_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         if code >= 0 && l != 0 {
             let m = &*(l as *const MSLLHOOKSTRUCT);
             let kind = if w as u32 == WM_MOUSEMOVE { Kind::Pointer } else { Kind::Click };
-            let own = m.dwExtraInfo == crate::desktop::OWN_MARK as usize;
+            let injected = m.flags & LLMHF_INJECTED != 0;
+            let own = m.dwExtraInfo == crate::desktop::OWN_MARK as usize
+                || for_our_press(injected, PRESSES.load(Ordering::SeqCst), PRESSED_UNTIL.load(Ordering::SeqCst), now_ms());
             if kind == Kind::Click && !own {
                 let what = match w as u32 {
                     WM_MOUSEWHEEL | WM_MOUSEHWHEEL => What::Scroll,
                     WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => What::LetGo,
                     _ => What::Press,
                 };
-                note(what, m.flags & LLMHF_INJECTED != 0);
+                note(what, injected);
             }
             record(kind, own);
         }
@@ -829,6 +866,13 @@ pub mod watch {
 
     #[cfg(test)]
     mod tests {
+        #[test]
+        fn a_click_windows_makes_for_our_press_is_not_the_person() {
+            assert!(super::for_our_press(true, 1, 0, 50) && super::for_our_press(true, 0, 100, 50));
+            // a hand on the mouse in that very moment, or a remote desktop later
+            assert!(!super::for_our_press(false, 1, 100, 50) && !super::for_our_press(true, 0, 100, 100));
+        }
+
         #[test]
         fn the_key_ui_automation_sends_is_not_the_person() {
             assert!(super::by_ui_automation(0xB9, 0x10, 0));

@@ -895,7 +895,7 @@ mod imp_watch {
 #[cfg(target_os = "windows")]
 use imp::watch as imp_watch;
 #[cfg(target_os = "windows")]
-pub use imp::watch::holds_modifier;
+pub use imp::watch::{holds_modifier, Pressing};
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod imp_watch {
