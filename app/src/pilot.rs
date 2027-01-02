@@ -277,7 +277,8 @@ Example, a scenario of many steps at once:
   --app NAME    macOS: work in the front window of NAME (as `figaro --windows`
                 names it), or in the window with that number, in the
                 background, while you work in others; the
-                pointer, the keys and the front window stay yours, Esc stops it
+                pointer, the keys and the front window stay yours; Ctrl+Esc
+                stops it from anywhere, Esc alone only in NAME itself
   --careful     ask for a \"yes\" before every step that cannot be undone, whatever
                 the window says (How it works → When to ask you)
 
@@ -796,6 +797,7 @@ fn in_background(app: &str) -> Result<(), String> {
     };
     // the engine started for this run inherits it, and so do the requests: its own socket
     std::env::set_var("FIGARO_ENGINE_WINDOW", w.id.to_string());
+    crate::desktop::watch::work_in(w.pid);
     let _ = BACKGROUND.set((w.app, w.pid));
     Ok(())
 }
@@ -1152,14 +1154,17 @@ fn watch_esc() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         std::thread::spawn(|| {
-            let (mut looks, mut ours) = (0, false);
+            let (mut looks, mut ours, mut there) = (0, false, true);
             loop {
                 std::thread::sleep(Duration::from_millis(30));
                 looks = if crate::desktop::key_down_now(crate::keys::ESCAPE) { looks + 1 } else { 0 };
                 if looks <= 1 {
                     ours = OWN_ESC.load(Ordering::SeqCst) > 0;
                 }
-                if persons_esc(looks, ours) && BUSY.load(Ordering::SeqCst) && !stopped() {
+                if looks == 0 {
+                    there = crate::desktop::watch::person_there();
+                }
+                if persons_esc(looks, ours) && crate::desktop::watch::escape_stops(there, crate::desktop::watch::control_down()) && BUSY.load(Ordering::SeqCst) && !stopped() {
                     // also at a question: “no” is a word and a button, Esc always stops
                     halt("esc");
                     // the engine stops the step under way; nothing to wait for
@@ -1589,7 +1594,7 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
         }
     }
     // "quit Calculator": the app itself asks about unsaved work
-    if let Some(a) = crate::launch::quick_quit(task).filter(|_| !went_on && !crate::compare::on()) {
+    if let Some(a) = crate::launch::quick_quit(task).filter(|_| BACKGROUND.get().is_none() && !went_on && !crate::compare::on()) {
         let summary = crate::launch::quit(&a);
         remember(task, true, &summary);
         emit(json!({"type": "quick", "target": a.name, "ok": true}));
@@ -1600,9 +1605,9 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
     #[cfg(target_os = "macos")]
     own_tab(|_| false);
     // "open Calculator", "open youtube", "search YouTube for lofi", "open Wi-Fi settings": one
-    // `open`, no model
-    let one_open = || crate::launch::quick(task).map(|t| (t, None)).or_else(|| crate::launch::direct(task).map(|(t, told)| (t, Some(told))));
-    if let Some((t, told)) = (!went_on && !crate::compare::on()).then(one_open).flatten() {
+    // `open`, no model. In the background nothing comes in front of the person
+    let one_open = || crate::launch::quick(task).map(|t| (t, None)).or_else(|| crate::launch::direct(task, may_be_private).map(|(t, told)| (t, Some(told))));
+    if let Some((t, told)) = (BACKGROUND.get().is_none() && !went_on && !crate::compare::on()).then(one_open).flatten() {
         #[cfg(target_os = "macos")]
         let shown = matches!(&t, crate::launch::Target::Url(url, _) if shown_already(&t, url));
         #[cfg(not(target_os = "macos"))]
@@ -1665,6 +1670,9 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
     let mut waits_on = String::new();
     let mut checks = 0;
     let mut looks_at_end = 0;
+    // what a short task said came of it, while the look at its last step goes on: nothing has
+    // run since, and the work itself is over
+    let mut claimed: Option<String> = None;
     let mut retried = false;
     // what a test found, and where its screenshots are kept
     let mut found: Vec<Value> = Vec::new();
@@ -1815,6 +1823,7 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
             whole = format!("{}{}{}", whole, ADDED, l);
             consent = format!("{}{}{}", consent, ADDED, l);
             own_words.push(l.to_string());
+            claimed = None;
             // the parts named before are no longer the whole of it
             first_plan.clear();
             troubled = true;
@@ -1862,7 +1871,7 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
             Planner::Codex => Some(("codex", "Codex")),
             _ => None,
         };
-        let full = plan.and_then(|(who, name)| crate::usage::now_of(who).map(|u| (name, u))).filter(|(_, u)| !warned && round > 1 && u.limit.used >= NEARLY_FULL);
+        let full = plan.and_then(|(who, name)| crate::usage::now_of(who).map(|u| (name, u))).filter(|(_, u)| !warned && claimed.is_none() && round > 1 && u.limit.used >= NEARLY_FULL);
         if let Some((name, u)) = full {
             warned = true;
             held.ask(None);
@@ -1929,6 +1938,9 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
                     learned.extend(done_steps(&early.steps, &early.shown, &early.results));
                 }
             };
+        }
+        if !early.steps.is_empty() {
+            claimed = None;
         }
         if answer.is_err() {
             spend.add(&std::mem::take(&mut *UNANSWERED.lock().unwrap()));
@@ -2489,6 +2501,9 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
             break;
         }
         let attempted = ran_early > 0 || !rest.is_empty();
+        if attempted {
+            claimed = None;
+        }
         // looking and pausing go on while the person is in the app; pressing and typing wait
         let mut stayed = None;
         let mut leave = || match BACKGROUND.get() {
@@ -2600,15 +2615,7 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
         // the screen after the earlier rounds was seen before this «done», and the engine has read
         // each control set now: nothing is left to look at
         let seen_already = plan.steps.iter().all(only_sets);
-        let long_way = !todo.is_empty() || busy_rounds >= CHECKED_FROM_ROUND;
-        let whole_check = plan.done.is_some() && all_ran && !plan.failed && !seen_already && !tested && (long_way || plan.steps.len() >= CHECKED_FROM_STEPS || saves(task)) && (checks < MAX_CHECKS || (unproven && checks == MAX_CHECKS)) && round < o.rounds;
-        let short_look = plan.done.is_some() && all_ran && !plan.failed && !tested && !proves_itself(&plan.steps, &results) && looks_at_end < MAX_LOOKS_AT_END && checks == 0 && round < o.rounds;
-        // the switch itself or the disk may tell what the model would be asked to look for
-        let by = if (whole_check || short_look) && checks == 0 { proven_here(task, &plan.steps, &shown, &results, &frame, &files, task_began, whole_check, long_way) } else { None };
-        if let Some(by) = by {
-            emit(json!({"type": "proven", "by": by}));
-        }
-        if let (Some(summary), true) = (&plan.done, whole_check && by.is_none()) {
+        if let (Some(summary), true) = (&plan.done, all_ran && !plan.failed && !seen_already && !tested && (!todo.is_empty() || busy_rounds >= CHECKED_FROM_ROUND || plan.steps.len() >= CHECKED_FROM_STEPS || saves(task)) && (checks < MAX_CHECKS || (unproven && checks == MAX_CHECKS)) && round < o.rounds) {
             checks += 1;
             acted = false;
             emit(json!({"type": "check", "claimed": summary}));
@@ -2620,12 +2627,13 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
         }
         // a short task: written before the last step ran, «done» is a guess, unless that step
         // tells by itself that it worked
-        if let (Some(summary), true) = (&plan.done, short_look && by.is_none()) {
+        if let (Some(summary), true) = (&plan.done, all_ran && !plan.failed && !tested && !proves_itself(&plan.steps, &results) && looks_at_end < MAX_LOOKS_AT_END && checks == 0 && round < o.rounds) {
             looks_at_end += 1;
             acted = false;
             emit(json!({"type": "check", "claimed": summary, "short": true}));
             let last = history.pop().unwrap_or_default();
             history.push(format!("{}\n{}", last, look_words(round, summary)));
+            claimed = Some(summary.clone());
             // the last step is still being drawn
             std::thread::sleep(Duration::from_millis(400));
             continue;
@@ -2642,18 +2650,27 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
             break;
         }
     }
+    // only the look at the end was cut short, by the person's hand or by trouble with the planner
+    // or the screen: the steps went through, and the task ends as it said
+    let unseen = !outcome.0 && look_cut_short(stopped(), &WHY.lock().unwrap(), fault.is_some()) && claimed.is_some();
+    if let Some(summary) = claimed.filter(|_| unseen) {
+        emit(json!({"type": "look_cut_short", "why": fault.take().unwrap_or_else(|| outcome.1.clone())}));
+        outcome = (true, summary);
+        quiet = false;
+    }
     let task = whole.as_str();
     if kind != "ignored" {
         remember(task, outcome.0, &outcome.1);
     }
-    let reflect = kind == "command" && troubled;
+    let reflect = kind == "command" && troubled && !unseen;
     // a task that ended well is learned; a recipe is told how it went
     let alone = learned.len() == replayed;
-    if let Some((app, intent)) = &recipe {
+    if let Some((app, intent)) = recipe.as_ref().filter(|_| !unseen) {
         crate::recipes::went(app, intent, outcome.0 && alone);
     }
     let plain = kind == "command" && !went_on && asks == 0 && !files.changed(Some(&file_task)) && task == left_task.as_str();
-    if outcome.0 && plain && !(recipe.is_some() && alone) {
+    // nobody saw how it ended: nothing is learned from it
+    if outcome.0 && plain && !unseen && !(recipe.is_some() && alone) {
         if let Some((app, window)) = &begun_in {
             // nothing done in a terminal or a password manager is kept to be run from memory
             let guarded = crate::forbidden::listed(app).is_some();
@@ -2709,7 +2726,7 @@ fn rounds_of(o: &Options, task: &str, left: Option<Left>) -> bool {
     }
     emit(done);
     // after Esc the person wants quiet, not a report; stray talk gets none either
-    if !stopped() && kind != "ignored" && !quiet {
+    if (!stopped() || unseen) && kind != "ignored" && !quiet {
         say(&crate::secret::mask(&outcome.1));
     }
     // the person has the answer; now look back at what went hard, while the conversation
@@ -3266,6 +3283,13 @@ fn work_on_files(files: &crate::files::Files, plan: &Plan, own_words: &[String],
 static IN_FRONT: AtomicBool = AtomicBool::new(false);
 const AFTER_OPEN: &str = "not run: the screen changed after open; decide again on the fresh screen";
 
+fn unless_behind(app: Option<&str>, open: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
+    match app {
+        Some(app) => Err(format!("Not opened: you work in one window of {} in the background, and this would come in front of the person. Do what can be done in that window, and say in the done line what is left.", app)),
+        None => open(),
+    }
+}
+
 /// The planner's steps: `open …` runs here, the rest through the engine. A step
 /// after an `open` was decided on a screen that is gone: see `go_on_after_open`.
 fn execute(steps: &[Value], frame_id: Option<u64>) -> Result<Vec<Value>, String> {
@@ -3311,15 +3335,17 @@ fn execute(steps: &[Value], frame_id: Option<u64>) -> Result<Vec<Value>, String>
     }
     IN_FRONT.store(false, Ordering::SeqCst);
     let what = steps[k].get("do").and_then(|d| d.as_str()).unwrap_or("").trim_start()[5..].trim().to_string();
-    let shown = Does::begin("open", trf!("Opening “{}”", opened_word(&what)));
-    let r = crate::compare::open(&what).unwrap_or_else(|| open_target(&what, steps[k]["fresh"] == true));
-    drop(shown);
+    let r = unless_behind(BACKGROUND.get().map(|(app, _)| app.as_str()), || {
+        let _shown = Does::begin("open", trf!("Opening “{}”", opened_word(&what)));
+        crate::compare::open(&what).unwrap_or_else(|| open_target(&what, steps[k]["fresh"] == true))
+    });
     let mut res = json!({"type": "result", "step": k + 1, "command": format!("open {}", what)});
     match r {
         Ok(said) => {
             *PAGE.lock().unwrap() = page_after(Page::None, &format!("open {}", what), true);
             res["status"] = json!("succeeded");
             res["message"] = json!(said);
+            res["in_front"] = json!(crate::compare::on() || IN_FRONT.load(Ordering::SeqCst));
         }
         Err(e) => {
             res["status"] = json!("failed");
@@ -4054,9 +4080,15 @@ fn check_words(round: usize, claimed: &str, plan: &str) -> String {
 /// The same for a short task, without the list of parts: one look at what the last step did.
 fn look_words(round: usize, claimed: &str) -> String {
     format!(
-        "Round {}: you wrote «{}» before the last step had run, so nobody has seen what came of it. Look at this screen and read the task again: is every part of what the person asked for there? If it is, reply with the done line alone, naming only what you see. If a part was left out, or the program asks something, shows an error or has not taken the step, finish the work. If this screen does not show whether it is done, open the place that does; never send a done line that says you cannot tell: when there is no way to find out, that is the failed line. A step that went through is not done again, unless this screen shows it did not take.",
+        "Round {}: you wrote «{}» before the last step had run, so nobody has seen what came of it. Look at this screen and read the task again: is every part of what the person asked for there? If it is, reply with the done line alone, naming only what you see. If a part was left out, or the program asks something, shows an error or has not taken the step, finish the work. If this screen does not show whether it is done, open the place that does; never send a done line that says you cannot tell: when there is no way to find out, that is the failed line. Some steps leave nothing to see (something copied, the sound muted, a key for the player): when such a step went through and nothing on this screen speaks against it, it is done. A step that went through is not done again, unless this screen shows it did not take; and what was sent, paid, ordered or deleted is never done a second time, whatever the screen shows.",
         round, claimed
     )
+}
+
+/// May a task whose look at the end was cut short still end as it said? Trouble with the planner or
+/// the screen takes nothing back, nor does a hand on the mouse. Esc, the button and «stop» do stop it.
+fn look_cut_short(stopped: bool, why: &str, fault: bool) -> bool {
+    if stopped { why == "user_input" } else { fault }
 }
 
 /// Does the last step that did something tell by itself that it worked, so that no look is needed?
@@ -4066,135 +4098,20 @@ fn look_words(round: usize, claimed: &str) -> String {
 fn proves_itself(steps: &[Value], results: &[Value]) -> bool {
     let word = |s: &Value| s["do"].as_str().unwrap_or("").split_whitespace().next().unwrap_or("").to_lowercase();
     let Some(k) = steps.iter().rposition(|s| !matches!(word(s).as_str(), "sleep" | "wait" | "look" | "move" | "release")) else { return true };
+    let result = results.iter().find(|r| r["type"] == "result" && r["step"].as_u64() == Some(k as u64 + 1));
+    let checks = result.and_then(|r| r["checks"].as_array());
     let read_back = || {
-        let checks = results.iter().find(|r| r["type"] == "result" && r["step"].as_u64() == Some(k as u64 + 1)).and_then(|r| r["checks"].as_array());
         checks.is_some_and(|c| c.iter().any(|c| matches!(c["kind"].as_str(), Some("text_value" | "control_state")) && c["verdict"] == "confirmed"))
     };
     match word(&steps[k]).as_str() {
-        "open" | "scroll" => true,
-        "set" => only_sets(&steps[k]) || read_back(),
+        "scroll" => true,
+        // what it opened did not come to the front in time: nobody knows what did
+        "open" => result.is_none_or(|r| r["in_front"] != false),
+        "set" => read_back() || (only_sets(&steps[k]) && checks.is_none_or(|c| !c.iter().any(|c| matches!(c["verdict"].as_str(), Some("uncertain" | "contradicted"))))),
         // a line break sends it somewhere, and what came of that is not in the field
         "text" => !steps[k]["do"].as_str().is_some_and(|d| d.contains('\n') || d.contains("\\n")) && read_back(),
         _ => false,
     }
-}
-
-/// Is what came of these steps certain without asking the model? By what it is known, if so.
-/// `whole`: the check of a whole task would come next, not the short look at its last step.
-#[allow(clippy::too_many_arguments)]
-fn proven_here(task: &str, steps: &[Value], shown: &[Value], results: &[Value], before: &Value, files: &crate::files::Files, began: std::time::SystemTime, whole: bool, long_way: bool) -> Option<&'static str> {
-    if stopped() {
-        return None;
-    }
-    // the cheap questions first: a look at the screen only when its answer can settle it
-    let controls = controls_may_tell(steps, shown, results, before, whole);
-    let path = if long_way { None } else { file_may_tell(task, steps, shown, results) };
-    if !controls && path.is_none() {
-        return None;
-    }
-    // the last step is still being drawn, and a switch may jump back
-    std::thread::sleep(Duration::from_millis(400));
-    let now = observe().ok()?;
-    if controls && switched(shown, before, &now) {
-        return Some("control");
-    }
-    path.filter(|p| files.just_saved(p, began).is_some() && titled_after(p, &now)).map(|_| "file")
-}
-
-/// Pauses and looks, which change nothing.
-fn idle(step: &Value) -> bool {
-    matches!(step["do"].as_str().unwrap_or("").split_whitespace().next().unwrap_or(""), "sleep" | "wait" | "look" | "move" | "release")
-}
-
-/// What the engine read back after step `k`, counted from 0: the detail of that check.
-fn read_back<'a>(results: &'a [Value], k: usize, kind: &str) -> Option<&'a str> {
-    let r = results.iter().find(|r| r["type"] == "result" && r["step"].as_u64() == Some(k as u64 + 1))?;
-    r["checks"].as_array()?.iter().find(|c| c["kind"] == kind && c["verdict"] == "confirmed").map(|c| c["detail"].as_str().unwrap_or(""))
-}
-
-/// The switch or check box this click was for, as the list of `frame` has it: only one is called
-/// so, and the list says whether it is on.
-fn switch_of<'a>(click: &Value, frame: &'a Value) -> Option<(&'a Value, bool)> {
-    let e = &click["element"];
-    let title = e["title"].as_str().filter(|t| !t.is_empty())?;
-    let mut same = frame["elements"].as_array()?.iter().filter(|x| x["title"] == title && (e["role"].is_null() || x["role"] == e["role"]));
-    let one = same.next().filter(|_| same.next().is_none())?;
-    match one["state"].as_str()?.split(',').next()? {
-        "on" => Some((one, true)),
-        "off" => Some((one, false)),
-        _ => None,
-    }
-}
-
-/// Can the controls themselves tell that every one of these steps worked? Each is a control the
-/// engine read back, or a click on a switch whose state the planner had in its list.
-fn controls_may_tell(steps: &[Value], shown: &[Value], results: &[Value], before: &Value, whole: bool) -> bool {
-    let mut any = false;
-    let all = steps.iter().enumerate().filter(|(_, s)| !idle(s)).all(|(k, s)| {
-        let what = s["do"].as_str().unwrap_or("").trim_start();
-        match what.split_whitespace().next().unwrap_or("") {
-            // «it is …»: chosen from a list. A text in a field may still wait for Return
-            "set" => {
-                any = true;
-                only_sets(s) || read_back(results, k, "control_state").is_some_and(|d| d.starts_with("it is «"))
-            }
-            "click" => {
-                any = true;
-                shown.get(k).is_some_and(|c| switch_of(c, before).is_some())
-            }
-            "scroll" => !whole,
-            "text" => !whole && !what.contains('\n') && !what.contains("\\n") && read_back(results, k, "text_value").is_some(),
-            _ => false,
-        }
-    });
-    any && all
-}
-
-/// Is every switch clicked the other way round now, in the same window? One clicked twice is
-/// where it was, and then nothing is proven.
-fn switched(shown: &[Value], before: &Value, now: &Value) -> bool {
-    let place = |f: &Value| ["app", "window_title"].map(|k| f["ax"][k].clone());
-    let clicked = |s: &&Value| s["do"].as_str().is_some_and(|d| d.trim_start().starts_with("click"));
-    place(before) == place(now)
-        && shown.iter().filter(clicked).all(|c| matches!((switch_of(c, before), switch_of(c, now)), (Some((a, was)), Some((b, is))) if was != is && a["role"] == b["role"]))
-}
-
-/// The file these steps save, when the disk can tell the rest: nothing but typing and saving, under
-/// the very name and in the very folder the task gives, and the task asks for nothing after that.
-fn file_may_tell<'a>(task: &str, steps: &'a [Value], shown: &[Value], results: &[Value]) -> Option<&'a str> {
-    let mut paths = steps.iter().filter_map(path_typed);
-    let path = paths.next().filter(|_| paths.next().is_none())?;
-    let saving = |s: &str| lang::words("pilot.save").iter().any(|w| s.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|x| x.starts_with(w)));
-    let plain = steps.iter().enumerate().filter(|(_, s)| !idle(s)).all(|(k, s)| {
-        let what = s["do"].as_str().unwrap_or("").trim();
-        let (verb, rest) = what.split_once(' ').unwrap_or((what, ""));
-        match verb {
-            "text" => path_typed(s).is_some() || read_back(results, k, "text_value").is_some(),
-            "key" => matches!(rest.trim(), "ctrl+s" | "cmd+s" | "ctrl+shift+s" | "cmd+shift+s" | "return" | "enter"),
-            "menu" => saving(rest),
-            "click" => shown.get(k).and_then(|c| c["element"]["title"].as_str()).is_some_and(saving),
-            _ => false,
-        }
-    });
-    let mut parts = path.rsplit(['/', '\\']).map(str::to_lowercase);
-    let (name, folder) = (parts.next()?, parts.next().filter(|f| !f.is_empty() && f != "~")?);
-    let said = task.to_lowercase();
-    let end = |w: &str| said.rfind(w).map(|at| at + w.len());
-    let last = end(&name)?.max(end(&folder)?);
-    let rest = said[last..].split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).count();
-    (plain && rest == 0).then_some(path)
-}
-
-/// Does the window in front show this very file? A program names its window after the document it
-/// has just saved; another document or a question of the program has another title.
-fn titled_after(path: &str, now: &Value) -> bool {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or("").to_lowercase();
-    let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s);
-    let title = now["ax"]["window_title"].as_str().unwrap_or("").to_lowercase();
-    // a word of its own: «plan» is not «plan 2» nor «floorplan»
-    let Some(rest) = title.trim_start_matches(['*', '•', '●', ' ']).strip_prefix(stem) else { return false };
-    let rest = name.strip_prefix(stem).and_then(|ext| rest.strip_prefix(ext)).unwrap_or(rest);
-    !stem.is_empty() && !title.starts_with(['*', '•', '●']) && (rest.is_empty() || [" -", " –", " —", " |"].iter().any(|d| rest.starts_with(d)))
 }
 
 /// A done line that is sent back to be checked against the screen, however short the task.
@@ -5891,6 +5808,20 @@ fn sends_on_return(ax: &Value) -> bool {
     }
     let title = s("window_title");
     in_browser(ax) && title.split(|c: char| !c.is_alphanumeric()).any(|w| lang::words("pilot.messenger_pages").contains(&w))
+}
+
+/// Is the person perhaps in a private window of a browser? An address opened from outside goes
+/// to an ordinary window, and its words into the history. True also when nobody can tell.
+fn may_be_private() -> bool {
+    let Ok(f) = observe() else { return true };
+    if !in_browser(&f["ax"]) {
+        return false;
+    }
+    #[cfg(target_os = "windows")]
+    let told = crate::engine::windows::browser_title();
+    #[cfg(not(target_os = "windows"))]
+    let told = f["ax"]["window_title"].as_str().map(String::from);
+    !told.is_some_and(|t| crate::launch::tells_ordinary(&t))
 }
 
 pub(crate) fn in_browser(ax: &Value) -> bool {
@@ -8191,69 +8122,6 @@ mod tests {
     }
 
     #[test]
-    fn a_switch_tells_itself_that_it_was_turned() {
-        let screen = |title: &str, dark: &str, sound: &str| {
-            json!({"ax": {"app": "Settings", "window_title": title}, "elements": [
-                {"role": "AXCheckBox", "title": "Dark theme", "state": dark}, {"role": "AXCheckBox", "title": "Sound", "state": sound},
-                {"role": "AXButton", "title": "Save", "state": ""}]})
-        };
-        let click = |name: &str, role: &str| json!({"do": "click 10,10", "element": {"title": name, "role": role}});
-        let (dark, sound, save) = (click("Dark theme", "AXCheckBox"), click("Sound", "AXCheckBox"), click("Save", "AXButton"));
-        let ran = |n: usize| (1..=n).map(|k| json!({"type": "result", "step": k, "status": "succeeded", "checks": []})).collect::<Vec<Value>>();
-        let before = screen("Appearance", "off", "on");
-        let told = |steps: &[Value], now: &Value| [true, false].map(|whole| controls_may_tell(steps, steps, &ran(steps.len()), &before, whole) && switched(steps, &before, now));
-        let one = std::slice::from_ref(&dark);
-        assert_eq!(told(one, &screen("Appearance", "on", "on")), [true; 2]);
-        assert_eq!(told(&[dark.clone(), json!({"do": "sleep 300"}), sound.clone()], &screen("Appearance", "on", "off, disabled")), [true; 2]);
-        // it did not turn, only one of two did, it is neither, the window is another one, it is gone
-        assert_eq!(told(one, &before), [false; 2]);
-        assert_eq!(told(&[dark.clone(), sound.clone()], &screen("Appearance", "on", "on")), [false; 2]);
-        assert_eq!(told(one, &screen("Appearance", "mixed", "on")), [false; 2]);
-        assert_eq!(told(one, &screen("Restart now?", "on", "on")), [false; 2]);
-        assert_eq!(told(one, &json!({"ax": before["ax"], "elements": []})), [false; 2]);
-        // turned there and back
-        assert_eq!(told(&[dark.clone(), dark.clone()], &before), [false; 2]);
-        // a button has no state, a key may do anything, and a point names nothing
-        for other in [save, json!({"do": "key return"}), json!({"do": "click 10,10"}), json!({"do": "open Notes"}), json!({"do": "set «Name» to Anna"})] {
-            assert_eq!(told(&[other.clone(), dark.clone()], &screen("Appearance", "on", "on")), [false; 2], "{other}");
-        }
-        // two of that name: which one was meant is not known
-        let mut twice = before.clone();
-        twice["elements"].as_array_mut().unwrap().push(json!({"role": "AXCheckBox", "title": "Dark theme", "state": "off"}));
-        assert!(!controls_may_tell(one, one, &ran(1), &twice, false));
-        // an item chosen from a list and read back; a text in a field waits for more
-        let set = [json!({"do": "set «Alignment» to Left"})];
-        let back = |detail: &str| vec![json!({"type": "result", "step": 1, "status": "succeeded", "checks": [{"kind": "control_state", "verdict": "confirmed", "detail": detail}]})];
-        assert!(controls_may_tell(&set, &set, &back("it is «Left»"), &before, true));
-        assert!(!controls_may_tell(&set, &set, &back("the field has the text"), &before, true));
-        assert!(!controls_may_tell(&[], &[], &[], &before, true));
-    }
-
-    #[test]
-    fn a_saved_file_tells_itself_only_when_nothing_is_open() {
-        let step = |d: &str| json!({"do": d});
-        let save = [step("key ctrl+s"), step(r"text C:\Work\Reports\plan.txt"), step("key return")];
-        let tells = |task: &str, steps: &[Value]| file_may_tell(task, steps, steps, &[]).is_some();
-        assert!(tells("Save this as plan.txt in Reports", &save));
-        assert!(tells(r"Save the note as C:\Work\Reports\plan.txt.", &save));
-        // another name, another folder or none named, and more to do after it
-        assert!(!tells("Save this as plan.pdf in Reports", &save));
-        assert!(!tells("Save this as plan.txt in Letters", &save));
-        assert!(!tells("Save this as plan.txt", &save));
-        assert!(!tells("Save this as plan.txt in Reports and mail it to Anna", &save));
-        // a step whose effect nobody saw
-        assert!(!tells("Save this as plan.txt in Reports", &[&[step("key ctrl+a"), step("key delete")], &save[..]].concat()));
-        assert!(!tells("Write «hello», save as plan.txt in Reports", &[&[step("text hello")], &save[..]].concat()));
-        let front = |title: &str| titled_after(r"C:\Work\Reports\plan.txt", &json!({"ax": {"window_title": title}}));
-        for yes in ["plan.txt - Notepad", "plan - Word", "Plan", "plan.txt — Edited"] {
-            assert!(front(yes), "{yes}");
-        }
-        for no in ["plan 2 - Word", "planner.txt - Notepad", "floorplan.txt", "*plan.txt - Notepad", "Save As", "Untitled - Notepad", "plan.txt.bak - Notepad", ""] {
-            assert!(!front(no), "{no}");
-        }
-    }
-
-    #[test]
     fn a_short_task_is_done_when_its_last_step_was_seen_to_work() {
         let proven = |steps: &[&str], kind: &str, verdict: &str| {
             let steps: Vec<Value> = steps.iter().map(|d| json!({"do": d})).collect();
@@ -8273,6 +8141,20 @@ mod tests {
         assert!(proven(&["click «Display»", "set «Night light» on"], "", "") && proven(&["open Notes"], "", "") && proven(&["scroll 300"], "", ""));
         assert!(proves_itself(&[], &[]));
         assert!(look_words(2, "Saved").contains("«Saved»"));
+        // the engine was not sure of the state, the program did not come to the front
+        assert!(!proven(&["set «Night light» on"], "control_state", "uncertain"));
+        let opened = |front: bool| proves_itself(&[json!({"do": "open Notes"})], &[json!({"type": "result", "step": 1, "status": "succeeded", "in_front": front})]);
+        assert!(opened(true) && !opened(false));
+    }
+
+    #[test]
+    fn a_look_cut_short_takes_nothing_back() {
+        // a click of the person, the planner out of reach
+        assert!(look_cut_short(true, "user_input", false) && look_cut_short(false, "", true));
+        for why in ["esc", "button", "stop", ""] {
+            assert!(!look_cut_short(true, why, true), "{why}");
+        }
+        assert!(!look_cut_short(false, "", false), "the model saw that it did not work");
     }
 
     #[test]
@@ -8321,6 +8203,19 @@ mod tests {
         assert!(l.feed("{\"done\":\"ok\"}").is_empty());
         assert_eq!(l.finish().as_deref(), Some("{\"done\":\"ok\"}"));
         assert_eq!(l.finish(), None);
+    }
+
+    #[test]
+    fn nothing_is_opened_from_the_background() {
+        let opened = std::cell::Cell::new(false);
+        let open = || {
+            opened.set(true);
+            Ok("Opened.".to_string())
+        };
+        let refused = unless_behind(Some("TextEdit"), open).unwrap_err();
+        assert!(refused.contains("TextEdit") && !opened.get());
+        assert_eq!(unless_behind(None, open), Ok("Opened.".to_string()));
+        assert!(opened.get());
     }
 
     #[test]

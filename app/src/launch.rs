@@ -179,9 +179,13 @@ fn settings_page(url: &str) -> bool {
 }
 
 /// A phrase that is one address in other words: a search on a site, a page of the system's
-/// settings. What to open and what to tell the person once it is open.
-pub fn direct(phrase: &str) -> Option<(Target, String)> {
+/// settings. What to open and what to tell the person once it is open. Nothing is searched for
+/// from a private window of a browser: there the planner types the address into that window.
+pub fn direct(phrase: &str, may_be_private: impl Fn() -> bool) -> Option<(Target, String)> {
     if let Some((name, url, what)) = search(phrase) {
+        if may_be_private() {
+            return None;
+        }
         return Some((Target::Url(url, browser_in_front()), trf!("Searched {} for “{}”.", name, what)));
     }
     let (_, win, mac) = SETTINGS.iter().find(|(n, ..)| Some(*n) == settings_asked(phrase))?;
@@ -189,9 +193,21 @@ pub fn direct(phrase: &str) -> Option<(Target, String)> {
     Some((Target::Url(page.to_string(), None), tr!("Opened the settings.").into()))
 }
 
+/// Browsers that name themselves in the title of a window and say there when it is private:
+/// «News - Google Chrome (Incognito)», «News - [InPrivate] - Edge». Firefox and Safari may not.
+const TELL_PRIVATE: &[&str] = &["Google Chrome", "Edge", "Brave", "Chromium", "Vivaldi"];
+
+/// Does the title of a browser's window say that it is an ordinary one?
+pub fn tells_ordinary(title: &str) -> bool {
+    let Some(tail) = TELL_PRIVATE.iter().filter_map(|b| title.rfind(b).map(|at| &title[at + b.len()..])).min_by_key(|t| t.len()) else { return false };
+    let all = title.to_lowercase();
+    !tail.contains(['(', '[']) && !lang::words("launch.private").iter().any(|w| all.contains(w))
+}
+
 /// "search YouTube for lofi", "search for lofi on YouTube": the site, the address, the words.
-/// None when anything else is asked in the same breath, or when the words need a choice ("the
-/// newest", "this"): there the planner has to look.
+/// None when more is said than that: a second request, a longer name of a product ("Google
+/// Drive"), where to search, what not to do, or words that need a choice ("the newest", "this").
+/// There the planner has to look: a round of it costs less than a wrong search told as done.
 fn search(phrase: &str) -> Option<(&'static str, String, String)> {
     let raw: Vec<&str> = phrase.split_whitespace().collect();
     // each word as it is compared, beside the word as it was said: «C++» stays «C++»
@@ -210,6 +226,8 @@ fn search(phrase: &str) -> Option<(&'static str, String, String)> {
     if !words.first().is_some_and(|(w, _)| said("search", w)) {
         return None;
     }
+    // the language it was asked in
+    let spoken = lang::Lang::ALL.into_iter().find(|&l| lang::words_of(l, "launch.search").contains(&words[0].0.as_str())).unwrap_or(lang::now());
     words.remove(0);
     let start = run(&mut words.iter());
     words.drain(..start);
@@ -225,7 +243,12 @@ fn search(phrase: &str) -> Option<(&'static str, String, String)> {
     let first_on = usize::from(words.first().is_some_and(|(w, _)| on(w)));
     let ahead = site_at(&words, first_on).filter(|(_, n)| first_on == 1 || words.get(first_on + n).is_some_and(|(w, _)| after(w)));
     let (site, mut what) = if let Some((s, n)) = ahead {
-        (s, words[first_on + n..].to_vec())
+        let what = words[first_on + n..].to_vec();
+        // «search in google drive for the invoice»: the name goes on, the words come after «for»
+        if !what.first().is_some_and(|(w, _)| after(w)) && what.iter().any(|(w, _)| after(w)) {
+            return None;
+        }
+        (s, what)
     } else {
         let at = (1..words.len()).rev().find(|&i| on(&words[i].0) && site_at(&words, i + 1).is_some_and(|(_, n)| i + 1 + n == words.len()))?;
         (site_at(&words, at + 1)?.0, words[..at].to_vec())
@@ -236,24 +259,35 @@ fn search(phrase: &str) -> Option<(&'static str, String, String)> {
     if what.is_empty() || what.len() > SEARCH_WORDS || site_at(&what, 0).is_some_and(|(_, n)| n == what.len()) {
         return None;
     }
-    // another site named as well, another sentence, "then", "and play it", "the newest", "this"
+    // «google docs», but not «a book on docs»: a longer name of a product, right after the site
+    if ahead.is_some() && what.first().is_some_and(|(w, _)| said("product", w)) {
+        return None;
+    }
+    // another sentence, anything after "and" or "then", "not", "my", "in Safari", "the newest", "this"
     let more = what.iter().enumerate().any(|(i, (w, raw))| {
         let last = i + 1 == what.len();
-        let and = lang::words("pilot.and").contains(&w.as_str());
-        said("then", w)
+        lang::words("pilot.and").contains(&w.as_str())
+            || lang::words("pilot.not").contains(&w.as_str())
+            || said("not", w)
+            || said("mine", w)
+            || said("then", w)
             || said("choose", w)
             || said("needs_screen", w)
             || (!last && raw.ends_with(['.', ',', ';', ':', '!', '?']))
-            || (and && what.get(i + 1).is_none_or(|(n, _)| said("act", n) || said("open", n) || said("search", n)))
-            || (on(w) && site_at(&what, i + 1).is_some())
+            // a second request without an «and»: «lofi play the first»
+            || (i > 0 && *raw == raw.to_lowercase() && said("act", w) && lang::words_of(spoken, "launch.act").contains(&w.as_str()))
+            || (on(w) && (site_at(&what, i + 1).is_some() || what[i + 1..].iter().any(|(x, _)| said("where", x) || browser_word(x))))
     });
     if more {
         return None;
     }
     let text = what.iter().map(|(_, raw)| *raw).collect::<Vec<_>>().join(" ");
-    let text = text.trim_matches(|c: char| c.is_whitespace() || ",.;:!?\"“”„«»".contains(c)).to_string();
-    let base = if site.0 == "wikipedia" { format!("https://{}.wikipedia.org/w/index.php?search=", lang::now().code()) } else { site.2.to_string() };
-    (!text.is_empty()).then(|| (site.1, base + &in_address(&text), text))
+    // quotes ask for the exact words, and the sites know only the straight ones
+    let text = text.replace(['“', '”', '„', '«', '»'], "\"");
+    let text = text.trim_matches(|c: char| c.is_whitespace() || ",.;:!?".contains(c)).to_string();
+    let base = if site.0 == "wikipedia" { format!("https://{}.wikipedia.org/w/index.php?search=", spoken.code()) } else { site.2.to_string() };
+    let told = text.trim_matches('"').to_string();
+    (told.chars().any(char::is_alphanumeric)).then(|| (site.1, base + &in_address(&text), told))
 }
 
 /// The words as an address takes them: everything but letters, digits and `-._~` as `%XX`, so
@@ -753,15 +787,40 @@ mod tests {
             ("search Google Maps for pizza", "https://www.google.com/maps/search/?api=1&query=pizza"),
             ("поищи в гугле погоду", "https://www.google.com/search?q=%D0%BF%D0%BE%D0%B3%D0%BE%D0%B4%D1%83"),
             // nothing said adds to the address or ends it
-            ("search google for C++ & R#1 100%", "https://www.google.com/search?q=C%2B%2B%20%26%20R%231%20100%25"),
+            ("search google for C++ R&D#1 100%", "https://www.google.com/search?q=C%2B%2B%20R%26D%231%20100%25"),
             ("search github for rust \"ui\"|calc", "https://github.com/search?q=rust%20%22ui%22%7Ccalc"),
             ("busca te amo en YouTube", "https://www.youtube.com/results?search_query=te%20amo"),
-            // «and» between the words of one thing
-            ("search youtube for tom and jerry", "https://www.youtube.com/results?search_query=tom%20and%20jerry"),
+            // the exact words, in the quotes the sites know
+            ("search google for “tom yum soup”.", "https://www.google.com/search?q=%22tom%20yum%20soup%22"),
+            ("search google for hotels in Paris", "https://www.google.com/search?q=hotels%20in%20Paris"),
+            // in the language it was asked in, whatever the language of the windows
+            ("search wikipedia for octopus", "https://en.wikipedia.org/w/index.php?search=octopus"),
+            ("busca en wikipedia pulpo", "https://es.wikipedia.org/w/index.php?search=pulpo"),
         ] {
             assert_eq!(url(said).as_deref(), Some(want), "{said}");
         }
         for said in [
+            // an «and» may begin a second request: the planner tells them apart
+            "search youtube for tom and jerry",
+            "search google for pizza near me and email it to Anna",
+            "найди на ютубе лофи и перешли Анне",
+            // a longer name: another product, where the words may be private
+            "search in google drive for the invoice",
+            "search on google docs contract",
+            "search in google workspace admin for the invoice",
+            "найди в гугл документах договор",
+            "найди в гугл диске договор",
+            "search on github issues crash",
+            "busca en google fotos playa",
+            // where to search, whose, and what not to do
+            "search on YouTube for lofi in Safari",
+            "search google for lofi in a new tab",
+            "найди на ютубе лофи в новой вкладке",
+            "search google for my invoices",
+            "найди рецепт борща не в гугле",
+            "busca lofi no en YouTube",
+            "cherche lofi pas sur YouTube",
+            "caută lofi nu pe YouTube",
             // more is asked than a search
             "search YouTube for lofi and play the first one",
             "search youtube for lofi, open the second video",
@@ -787,6 +846,19 @@ mod tests {
         ] {
             assert_eq!(url(said), None, "{said}");
         }
+    }
+
+    #[test]
+    fn a_search_leaves_a_private_window_to_the_planner() {
+        for yes in ["News - Google Chrome", "News - Google Chrome - Anna", "News - Brave", "News - Microsoft\u{200B} Edge"] {
+            assert!(tells_ordinary(yes), "{yes}");
+        }
+        for no in ["News - Google Chrome (Incognito)", "News - Google Chrome (Инкогнито)", "News - [InPrivate] - Microsoft Edge", "News — Private Browsing", "News", ""] {
+            assert!(!tells_ordinary(no), "{no}");
+        }
+        assert!(direct("search youtube for lofi", || true).is_none() && direct("search youtube for lofi", || false).is_some());
+        // a page of the settings is no address in a browser
+        assert!(direct("open Wi-Fi settings", || true).is_some());
     }
 
     #[test]

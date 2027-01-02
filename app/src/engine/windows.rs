@@ -738,6 +738,7 @@ pub fn menu_at(path: &[String]) -> Result<String, String> {
                 close(&mut opened);
                 return Err(format!("«{}» is greyed out now: the app does not allow it here.", went.join(" > ")));
             }
+            let _ours = crate::desktop::Pressing::begin();
             let pressed = item.get_pattern::<UIInvokePattern>().and_then(|p| p.invoke());
             if pressed.is_err() {
                 close(&mut opened);
@@ -975,6 +976,23 @@ fn press_refused(code: i32) -> bool {
     !MAY_HAVE_WORKED.contains(&(code as u32))
 }
 
+/// The title of the browser window in front as it is told to a screen reader: Chrome says there
+/// that the window is private, and not in the title everybody sees.
+pub fn browser_title() -> Option<String> {
+    let mut ax = WinAx::new();
+    let ui = ax.ui().ok()?;
+    let window = ui.element_from_handle((crate::desktop::front_window() as isize).into()).ok()?;
+    let walker = ui.get_raw_view_walker().ok()?;
+    let mut kid = walker.get_first_child(&window).ok();
+    while let Some(k) = kid {
+        if k.get_classname().is_ok_and(|c| c == "BrowserRootView") {
+            return k.get_name().ok();
+        }
+        kid = walker.get_next_sibling(&k).ok();
+    }
+    None
+}
+
 /// The control under `pt` pressed through UI Automation, if it still has `role`. The
 /// pointer does not move. Ok also when it may have worked: the effect check decides.
 pub fn press_at(pt: (f64, f64), role: &str) -> Result<(), String> {
@@ -993,6 +1011,7 @@ pub fn press_at(pt: (f64, f64), role: &str) -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         com_here();
+        let _ours = crate::desktop::Pressing::begin();
         let _ = tx.send(press.run().map_err(|e| (e.code(), e.to_string())));
     });
     let begun = Instant::now();

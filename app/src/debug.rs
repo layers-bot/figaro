@@ -168,7 +168,6 @@ pub fn event(v: &Value) {
         "ask_answer" => trf!("You answered: “{}”", s("heard")),
         "check" if v["refused"].is_string() => trf!("The check was not accepted: {}", s("refused")),
         "check" => tr!("It says it is done: sent to check on a fresh screenshot").into(),
-        "proven" => tr!("Seen to be done by the control or the file itself: no check needed").into(),
         "retry" => trf!("The connection broke, trying again: {}", s("why")),
         "ground" if v["error"].is_string() => trf!("Did not find “{}”: {}", s("target"), s("error")),
         "ground" => trf!("Found “{}” ({}): {},{}", s("target"), s("via"), v["x"], v["y"]),
